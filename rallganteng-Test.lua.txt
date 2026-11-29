@@ -1,0 +1,2989 @@
+--[[
+    ANCH HUB | Own a World  (v0.1 Beta - Navy UI)
+
+    Fitur:
+      Auto Farm         Pasang & pukul block di petak pilihan (grid 5x5), ambil drop
+      Auto Collect      Datangi drop di baris kaki, pungut, kembali (server hanya terima ~1 tile)
+      Anti-AFK          Tidak di-kick saat ditinggal
+
+    Right Shift = buka/tutup jendela.
+]]
+
+local HUB_VERSION = "0.1 Beta"   -- satu-satunya tempat nomor versi
+
+-- Batas 200 local per fungsi (Delta & executor lain): nilai yang hanya dipakai di satu bagian
+-- disimpan sebagai field tabel ini, bukan local tingkat atas.
+local Priv = {}
+
+----------------------------------------------------------------------
+-- PENJAGA IDENTITAS THREAD (sama dengan hub GrowBlox)
+----------------------------------------------------------------------
+-- Thread kita bisa kehilangan kapabilitasnya setelah memanggil fungsi milik game lalu yield.
+-- Setiap task.wait memulihkan identitas awal skrip.
+Priv.BASE_IDENTITY = (getthreadidentity and select(2, pcall(getthreadidentity))) or nil
+if type(Priv.BASE_IDENTITY) ~= "number" then Priv.BASE_IDENTITY = nil end
+local function ReclaimIdentity()
+    if Priv.BASE_IDENTITY and setthreadidentity then
+        pcall(setthreadidentity, Priv.BASE_IDENTITY)
+    end
+end
+Priv._realTask = task
+Priv._realWait = Priv._realTask.wait
+local task = setmetatable({
+    wait = function(...)
+        local r = table.pack(Priv._realWait(...))
+        ReclaimIdentity()
+        return table.unpack(r, 1, r.n)
+    end,
+}, { __index = Priv._realTask })
+
+----------------------------------------------------------------------
+-- SESI & CEGAH DOBEL EKSEKUSI
+----------------------------------------------------------------------
+local G = (getgenv and getgenv()) or _G
+
+if not game:IsLoaded() then
+    pcall(function() game.Loaded:Wait() end)
+end
+do
+    local plrs = game:GetService("Players")
+    local t0 = os.clock()
+    while not plrs.LocalPlayer and os.clock() - t0 < 30 do task.wait(0.1) end
+end
+
+if G.__ANCHHub_LoadingAt and (os.clock() - G.__ANCHHub_LoadingAt) < 4.5 then
+    return
+end
+G.__ANCHHub_LoadingAt = os.clock()
+
+-- Kunci sesi sama dengan hub GrowBlox: memuat hub mana pun menutup sesi hub sebelumnya.
+for _, key in ipairs({ "__ANCHHubSession" }) do
+    if G[key] then
+        G[key].Alive = false
+        if G[key].Cleanup then pcall(G[key].Cleanup) end
+    end
+    G[key] = nil
+end
+
+local Session = { Alive = true, Connections = {} }
+Session.Cleanup = function() Session.Alive = false end
+G.__ANCHHubSession = Session
+
+local function alive()
+    return Session.Alive and G.__ANCHHubSession == Session
+end
+
+local function trackConn(conn)
+    if conn then table.insert(Session.Connections, conn) end
+    return conn
+end
+----------------------------------------------------------------------
+-- SERVICES & REFERENSI GAME (OWN A WORLD)
+----------------------------------------------------------------------
+local cloneref = (cloneref or clonereference or function(instance) return instance end)
+
+local Players = cloneref(game:GetService("Players"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local HttpService = cloneref(game:GetService("HttpService"))
+local RunService = cloneref(game:GetService("RunService"))
+local VirtualUser = cloneref(game:GetService("VirtualUser"))
+local StarterGui = cloneref(game:GetService("StarterGui"))
+
+local Player = Players.LocalPlayer
+
+-- ANTREAN UI: pembaruan UI dari thread fitur yang izinnya turun dijalankan oleh Heartbeat skrip.
+Priv.UIQueue = {}
+local function RunOnUI(fn)
+    if #Priv.UIQueue < 200 then Priv.UIQueue[#Priv.UIQueue + 1] = fn end
+end
+trackConn(RunService.Heartbeat:Connect(function()
+    if #Priv.UIQueue == 0 then return end
+    local q = Priv.UIQueue
+    Priv.UIQueue = {}
+    for _, fn in ipairs(q) do pcall(fn) end
+end))
+
+-- Semua akses ke game lewat tabel ini, supaya kalau game update cukup diperbaiki di sini.
+--
+-- Struktur game (LocalScript PlayerScripts.SproutClient):
+--   app        = tabel {state, input, me, send, enter, leave, select, ...}
+--   app.state  = data pemain: inv{inv={{id,n},...}, gems, slots, worn}, selected, quick, world, uid
+--   app.input  = {left, right, jump, down, punch, punchPressed}: dibaca game tiap frame
+--   app.me     = fisika karakter {x, y, vx, vy, grounded, facing, dead}; tile = floor(x), floor(y)
+--   app.send   = Net:FireServer(...) (RemoteEvent ReplicatedStorage.Sprout.Net.Net)
+--   world      = {name, fg, bg, water, win (buffer u16), trees, drops, meta, lock, spawnX, spawnY}
+--                tile idx = y*100+x, id = buffer.readu16(world.fg, idx*2)
+--   Perintah server: "use",x,y,itemId (pukul kalau itemId 1 = Fist, selain itu pasang/tanam);
+--                    "collect",dropId (server menolak kalau jauh, server terima ~1 tile; game hanya memungut drop di tile yang sama)
+--
+-- JANGAN mengubah ReplicatedStorage.Sprout.Config.MOVE atau me-hook FireServer/pcall/dll:
+-- modul Integrity game melaporkannya ke server tiap 10 dtk.
+local Game = { cache = {}, FIST = 1, GEM_ITEM = 27 }
+
+function Game.App()
+    local a = Game.cache.app
+    if a and type(rawget(a, "state")) == "table" and type(rawget(a, "input")) == "table" then return a end
+    Game.cache.app = nil
+    if type(filtergc) ~= "function" then return nil end
+    local ok, t = pcall(filtergc, "table", { Keys = { "state", "input", "me", "send", "enter" } }, true)
+    if ok and type(t) == "table" then
+        Game.cache.app = t
+        return t
+    end
+    return nil
+end
+
+-- Modul data game di ReplicatedStorage.Sprout: Game.Mod("Items"), Game.Mod("Config"), Game.Mod("WorldSize")
+function Game.Mod(name)
+    local c = Game.cache["mod." .. name]
+    if c then return c end
+    local ok, mod = pcall(function()
+        local sp = game:GetService("ReplicatedStorage"):FindFirstChild("Sprout")
+        local m = sp and sp:FindFirstChild(name)
+        return m and require(m)
+    end)
+    if ok and type(mod) == "table" then Game.cache["mod." .. name] = mod; return mod end
+    return nil
+end
+
+function Game.Cfg(key, default)
+    local C = Game.Mod("Config")
+    local v = C and C[key]
+    if v == nil then return default end
+    return v
+end
+
+function Game.Item(id)
+    local I = Game.Mod("Items")
+    if not (I and I.get) then return nil end
+    local ok, d = pcall(I.get, id)
+    return ok and d or nil
+end
+
+function Game.ItemName(id)
+    local d = Game.Item(id)
+    return d and tostring(d.name) or ("#" .. tostring(id))
+end
+
+function Game.IsTool(id)
+    local I = Game.Mod("Items")
+    if not (I and I.isTool) then return id == 1 or id == 2 end
+    local ok, v = pcall(I.isTool, id)
+    return ok and v == true
+end
+
+function Game.IsSolid(id)
+    if id == 0 then return false end
+    local I = Game.Mod("Items")
+    if not (I and I.isSolid) then return true end
+    local ok, v = pcall(I.isSolid, id)
+    return (not ok) or v == true
+end
+
+-- Cari item lewat nama: daftar {id, name}, yang namanya diawali kata kunci didahulukan
+function Game.SearchItems(q, limit)
+    q = tostring(q or ""):lower()
+    local I = Game.Mod("Items")
+    local out = {}
+    if q == "" or not (I and type(I.defs) == "table") then return out end
+    for id, d in pairs(I.defs) do
+        local n = type(d) == "table" and type(d.name) == "string" and d.name or nil
+        if n and d.kind ~= "seed" then
+            local ln = n:lower()
+            local at = ln:find(q, 1, true)
+            if at then out[#out + 1] = { id = tonumber(id) or d.id, name = n, rank = (at == 1 and 0 or 1) + #n / 1000 } end
+        end
+    end
+    table.sort(out, function(a, b) return a.rank < b.rank end)
+    while #out > (limit or 12) do table.remove(out) end
+    return out
+end
+
+------------------------------------------------------------------ pemain & world
+function Game.State()
+    local a = Game.App()
+    return a and a.state or nil
+end
+
+function Game.World()
+    local s = Game.State()
+    return s and s.world or nil
+end
+
+function Game.WorldName()
+    local w = Game.World()
+    return w and tostring(w.name or "") or ""
+end
+
+function Game.Width() return Game.Cfg("WORLD_W", 100) end
+
+function Game.Height(w)
+    w = w or Game.World()
+    local WS = Game.Mod("WorldSize")
+    if w and WS and WS.height then
+        local ok, h = pcall(WS.height, w)
+        if ok and type(h) == "number" then return h end
+    end
+    return Game.Cfg("WORLD_H", 60)
+end
+
+function Game.InBounds(x, y, w)
+    return x >= 0 and y >= 0 and x < Game.Width() and y < Game.Height(w)
+end
+
+function Game.Fg(x, y, w)
+    w = w or Game.World()
+    if not (w and type(w.fg) == "buffer") or not Game.InBounds(x, y, w) then return nil end
+    return buffer.readu16(w.fg, (y * Game.Width() + x) * 2)
+end
+
+function Game.Bg(x, y, w)
+    w = w or Game.World()
+    if not (w and type(w.bg) == "buffer") or not Game.InBounds(x, y, w) then return nil end
+    return buffer.readu16(w.bg, (y * Game.Width() + x) * 2)
+end
+
+function Game.Tree(x, y, w)
+    w = w or Game.World()
+    return w and type(w.trees) == "table" and w.trees[y * Game.Width() + x] or nil
+end
+
+function Game.Me()
+    local a = Game.App()
+    return a and a.me or nil
+end
+
+-- Tile tempat karakter berdiri (x, y, facing) atau nil
+function Game.Tile()
+    local me = Game.Me()
+    if not (me and type(me.x) == "number") then return nil end
+    return math.floor(me.x), math.floor(me.y), (me.facing or 1) < 0 and -1 or 1
+end
+
+function Game.InWorld()
+    local me = Game.Me()
+    return Game.World() ~= nil and me ~= nil and not me.dead
+end
+
+function Game.Gems()
+    local s = Game.State()
+    return s and s.inv and tonumber(s.inv.gems) or 0
+end
+
+-- Jumlah item di tas (tool dianggap 1, sama seperti game)
+function Game.Count(id)
+    if Game.IsTool(id) then return 1 end
+    local s = Game.State()
+    local list = s and s.inv and s.inv.inv
+    if type(list) ~= "table" then return 0 end
+    local n = 0
+    for _, e in ipairs(list) do
+        if type(e) == "table" and e[1] == id then n += tonumber(e[2]) or 0 end
+    end
+    return n
+end
+
+-- Tile boleh dipukul? Bedrock/Main Door (unbreakable) & semua lock tidak pernah disentuh.
+function Game.CanBreak(id)
+    if not id or id == 0 then return false end
+    local d = Game.Item(id)
+    if not d then return false end
+    if d.unbreakable or d.noPunch then return false end
+    if d.kind == "lock" or d.kind == "maindoor" then return false end
+    return true
+end
+
+-- Layer tempat item dipasang: "bg" untuk background, selain itu "fg"
+function Game.LayerOf(id)
+    local d = Game.Item(id)
+    return (d and d.kind == "bg") and "bg" or "fg"
+end
+
+------------------------------------------------------------------ aksi
+function Game.Send(...)
+    local a = Game.App()
+    if not (a and type(a.send) == "function") then return false end
+    return (pcall(a.send, ...))
+end
+
+-- Satu pukulan/pasangan ke tile. Game memberi jeda PUNCH_COOLDOWN antar aksi.
+function Game.Use(x, y, id) return Game.Send("use", x, y, id) end
+function Game.Punch(x, y) return Game.Use(x, y, Game.FIST) end
+
+function Game.Cooldown() return Game.Cfg("PUNCH_COOLDOWN", 0.2) end
+Priv.FRICTION = (type(Game.Cfg("MOVE")) == "table" and tonumber(Game.Cfg("MOVE").friction)) or 42
+function Game.Reach() return Game.Cfg("REACH", 4.3) end
+
+------------------------------------------------------------------ gerak (input virtual)
+-- Game membaca app.input tiap frame, jadi cukup diisi. Selalu lepas lagi lewat Game.Release.
+function Game.SetMove(left, right, jump)
+    local a = Game.App()
+    if not a then return end
+    a.input.left, a.input.right = left == true, right == true
+    if jump ~= nil then a.input.jump = jump == true end
+end
+
+function Game.Release()
+    local a = Game.App()
+    if not a then return end
+    a.input.left, a.input.right, a.input.jump, a.input.down = false, false, false, false
+end
+
+-- Jalan mendatar sampai x karakter ~ tx. stopFn() true = batal. Mengembalikan true kalau sampai.
+function Game.WalkToX(tx, timeout, stopFn)
+    local me = Game.Me()
+    if not me then return false end
+    local t0 = os.clock()
+    local lastX, stuckAt = me.x, os.clock()
+    local reached = false
+    while alive() and os.clock() - t0 < (timeout or 4) do
+        if stopFn and stopFn() then break end
+        local dx = tx - me.x
+        if math.abs(dx) <= 0.12 then reached = true; break end
+        -- Lepas tombol lebih awal sesuai jarak pengereman (friction game) supaya tidak kebablasan
+        local vx = tonumber(me.vx) or 0
+        local brake = (vx * vx) / (2 * Priv.FRICTION)
+        local towards = (dx > 0 and vx > 0) or (dx < 0 and vx < 0)
+        if towards and math.abs(dx) <= brake then
+            Game.SetMove(false, false)
+        else
+            Game.SetMove(dx < 0, dx > 0)
+        end
+        task.wait()
+        if math.abs(me.x - lastX) > 0.02 then lastX, stuckAt = me.x, os.clock()
+        elseif os.clock() - stuckAt > 0.6 then break end
+    end
+    Game.SetMove(false, false)
+    return reached
+end
+
+-- Drop di world: { [id] = {id, item, n, x, y} }
+function Game.Drops()
+    local w = Game.World()
+    return w and type(w.drops) == "table" and w.drops or {}
+end
+----------------------------------------------------------------------
+-- CONFIG, NOTIFY & STATISTIK SESI
+----------------------------------------------------------------------
+Priv.CONFIG_FILE = "ANCHHub_OwnAWorld_" .. tostring(Player.UserId) .. ".json"
+
+local Config = {
+    -- Jendela
+    uiLayout = "Auto",
+    uiScale = 1,
+    uiAnim = true,
+    autoRestore = true,      -- nyalakan lagi fitur yang aktif saat skrip terakhir ditutup
+    session = {},
+    -- Auto Farm (sama dengan GrowBlox: petak dipilih di grid 5x5, relatif ke tile karakter)
+    farmMode = "Place + Break",   -- "Place + Break" / "Break saja" / "Place saja"
+    farmPlaceId = 3,              -- Dirt
+    farmGrid = { ["1,0"] = true },
+    farmPlaceMs = 250,            -- jeda antar pasang (game menahan aksi < 0.2 dtk)
+    farmDelay = 0.22,             -- jeda antar pukulan, detik
+    farmBreakBg = true,           -- pukul juga background kalau block depannya sudah kosong
+    farmTake = true,              -- jalan ke drop di baris karakter supaya terambil
+    farmWorld = "",               -- world tempat Auto Farm terakhir dinyalakan (pulihkan hanya di sini)
+    -- Auto Collect
+    collectWalk = 4,              -- drop sejauh ini (tile) didatangi
+    collectMode = "Walk",         -- "Walk" (jalan kaki) / "Teleport" (lompat ke drop lalu kembali)
+    -- Click TP
+    clickTpMode = "Shift + Click",  -- "Shift + Click" (PC) / "Click" (setiap klik / ketukan HP)
+}
+
+function Priv.LoadConfig()
+    pcall(function()
+        if not (isfile and readfile and isfile(Priv.CONFIG_FILE)) then return end
+        local data = HttpService:JSONDecode(readfile(Priv.CONFIG_FILE))
+        for key, value in pairs(data) do
+            if Config[key] ~= nil and type(value) == type(Config[key]) then
+                Config[key] = value
+            end
+        end
+    end)
+end
+
+-- Jarak "collect" yang diterima server: diukur di game, 0.94 tile diterima, 1.27 ditolak.
+-- (Game sendiri hanya memungut drop di tile yang sama dengan pemain.) Lebih jauh: HARUS didatangi.
+Priv.PICK_RANGE = 1.0
+-- Lompatan posisi terjauh yang tidak ditarik balik game (diukur: 3 tile diterima, 4 ditolak)
+Priv.MAX_JUMP = 3.2
+
+local UIInitializing = true
+
+local function SaveConfig()
+    if UIInitializing then return end
+    pcall(function()
+        if writefile then writefile(Priv.CONFIG_FILE, HttpService:JSONEncode(Config)) end
+    end)
+end
+
+Priv.LoadConfig()
+
+-- Angka ringkas: 1.23K / 4.5M / 9.32B
+Priv.SUFFIX = { "", "K", "M", "B", "T" }
+local function Short(n)
+    n = tonumber(n) or 0
+    local i = 1
+    while math.abs(n) >= 1000 and i < #Priv.SUFFIX do n /= 1000; i += 1 end
+    return (i == 1 and tostring(math.floor(n)) or string.format("%.2f", n):gsub("%.?0+$", "")) .. Priv.SUFFIX[i]
+end
+
+local function Trim(text)
+    return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local ToastHook = nil
+
+local function Notify(message, title, duration, forceShow)
+    Session.Feed = Session.Feed or {}
+    table.insert(Session.Feed, 1, { at = os.time(), text = tostring(message), title = title })
+    if #Session.Feed > 40 then table.remove(Session.Feed) end
+    if UIInitializing and not forceShow then return end
+    if ToastHook then
+        if pcall(ToastHook, tostring(message), title, duration) then return end
+        local hook = ToastHook
+        RunOnUI(function() hook(tostring(message), title, duration) end)
+        return
+    end
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title or "ANCH HUB | Own a World",
+            Text = tostring(message),
+            Duration = duration or 4,
+        })
+    end)
+end
+
+-- Tabel fitur dibuat di sini (isinya diisi file fitur masing-masing) supaya UI & registry
+-- bisa merujuknya walau filenya belum dimuat.
+local Collect = { on = false, status = "Idle", picked = 0, items = {} }
+local Farm = { on = false, token = 0, status = "Idle", stats = { placed = 0, broken = 0, picked = 0, cycles = 0 } }
+
+-- Statistik sesi (dashboard & HUD)
+local Stats = { T0 = os.clock(), gems0 = nil }
+function Stats.Reset()
+    Stats.T0 = os.clock()
+    Stats.gems0 = Game.Gems()
+end
+function Stats.GemsGained()
+    return math.max(0, Game.Gems() - (Stats.gems0 or Game.Gems()))
+end
+----------------------------------------------------------------------
+-- TIER AKUN: FREE vs PREMIUM (pola sama dengan hub GrowBlox)
+----------------------------------------------------------------------
+-- Loader menaruh hasil verifikasi key di getgenv().ANCHHub_Auth SEBELUM memuat skrip ini:
+--   { key = "ANCH-FREE-AB12", tier = "free"|"premium", user = "...", remainingText, expiresAt }
+-- Pembatas sebenarnya: build FREE tidak memuat kode fitur premium (build.py FREE_EXCLUDE).
+-- Gate di bawah hanya mengunci toggle supaya fitur premium tetap terlihat.
+local Gate = {
+    tier = "premium",
+    key = "",
+    user = "",
+    remainingText = "",
+    expiresAt = nil,
+    unverified = false,
+    denyAt = 0,
+}
+
+-- Fitur yang boleh dipakai akun FREE (kunci di tabel Features). Sama dengan GrowBlox:
+-- Auto Farm & Anti-AFK gratis. Fitur yang di-port berikutnya ditentukan per fitur.
+Gate.ALL_FREE = false
+Gate.FREE_FEATURES = {
+    autofarm = true,
+    autocollect = true,  -- Auto Farm tanpa collect tidak berguna, jadi ikut gratis
+    clicktp = true,
+    autofish = true,
+    antiafk = true,
+}
+
+do
+    local auth = rawget(G, "ANCHHub_Auth")
+    if type(auth) == "table" then
+        Gate.key = tostring(auth.key or "")
+        Gate.user = tostring(auth.user or "")
+        Gate.remainingText = tostring(auth.remainingText or "")
+        Gate.expiresAt = tonumber(auth.expiresAt)
+        local t = tostring(auth.tier or ""):lower()
+        if t == "free" or t == "premium" then
+            Gate.tier = t
+        else
+            Gate.tier = Gate.key:upper():match("^ANCH%-FREE%-") and "free" or "premium"
+        end
+    else
+        Gate.unverified = true
+    end
+    if ANCHHUB_BUILD_TIER == "free" then Gate.tier = "free" end
+    if Gate.user == "" then Gate.user = (Player and Player.Name) or "-" end
+end
+
+function Gate.IsFree() return Gate.tier == "free" end
+function Gate.Label() return Gate.IsFree() and "FREE" or "PREMIUM" end
+function Gate.FeatureAllowed(key)
+    if Gate.ALL_FREE or not Gate.IsFree() then return true end
+    return Gate.FREE_FEATURES[key] == true
+end
+function Gate.CfgAllowed() return true end
+function Gate.InputLocked() return false end
+
+function Gate.Deny(label)
+    local now = os.clock()
+    if now - (Gate.denyAt or 0) < 2 then return false end
+    Gate.denyAt = now
+    local msg = (label and label ~= "" and (label .. " hanya untuk akun Premium") or "Fitur ini hanya untuk akun Premium")
+    if Session.UI and Session.UI.Toast then pcall(Session.UI.Toast, msg, "bad") else Notify(msg, "ANCH HUB", 4) end
+    return false
+end
+
+function Gate.Remaining()
+    local exp = Gate.expiresAt
+    if not exp then return Gate.remainingText end
+    local left = math.floor((exp / 1000) - os.time())
+    if left <= 0 then return "expired" end
+    local d = left // 86400
+    if d > 0 then return string.format("%dh %dj", d, (left % 86400) // 3600) end
+    local h = left // 3600
+    if h > 0 then return string.format("%dj %dm", h, (left % 3600) // 60) end
+    return string.format("%dm", math.max(1, left // 60))
+end
+
+function Gate.AccountLines()
+    local keyTxt = Gate.key
+    if keyTxt == "" then keyTxt = Gate.unverified and "tanpa key (mode dev)" or "-" end
+    local extra = Gate.Remaining()
+    if extra == "" and Gate.unverified then extra = "lokal" end
+    return Gate.user, keyTxt, extra
+end
+
+Session.Gate = Gate
+----------------------------------------------------------------------
+-- AUTO FARM (port dari GrowBlox: grid 5x5, place + break, ambil drop)
+----------------------------------------------------------------------
+-- Mekanisme:
+--   Anchor = tile tempat karakter berdiri saat Start. Petak kerja = petak grid 5x5 yang dinyalakan,
+--   relatif ke anchor (maks 2 tile, selalu di dalam REACH 4.3).
+--   Tiap putaran: pasang block di petak kosong -> pukul petak sampai pecah -> jalan ke drop yang
+--   ada di baris kaki (server hanya terima ~1 tile) -> kembali ke anchor.
+--   Berhenti kalau world berganti, karakter terdorong jauh dari anchor, atau block habis.
+-- Belum di-port dari GrowBlox: refill block dari world lain, auto drop seed, multi target/Rayman.
+do (function()
+    local MAX_HITS = 60          -- pengaman: tile yang tidak pecah setelah sekian pukulan dilewati
+    local COLLECT_RANGE = 3      -- drop sejauh ini (tile) dari anchor didatangi
+
+    local function live(token) return Farm.on and Farm.token == token and alive() end
+
+    local function activeOffsets()
+        local list = {}
+        for key, on in pairs(Config.farmGrid) do
+            if on then
+                local dx, dy = tostring(key):match("^(-?%d+),(-?%d+)$")
+                dx, dy = tonumber(dx), tonumber(dy)
+                if dx and dy and not (dx == 0 and dy == 0) then
+                    list[#list + 1] = { dx = dx, dy = dy }
+                end
+            end
+        end
+        table.sort(list, function(a, b)
+            if a.dy ~= b.dy then return a.dy < b.dy end
+            return a.dx < b.dx
+        end)
+        return list
+    end
+
+    -- Tile yang akan dipukul: fg kalau ada, kalau fg kosong & farmBreakBg -> bg. nil = tidak ada.
+    local function breakTarget(x, y)
+        local fg = Game.Fg(x, y)
+        if fg == nil then return nil end
+        if fg ~= 0 then return Game.CanBreak(fg) and fg or nil end
+        if Game.Tree(x, y) then return nil end
+        local bg = Game.Bg(x, y)
+        if Config.farmBreakBg and bg and bg ~= 0 and Game.CanBreak(bg) then return bg end
+        return nil
+    end
+
+    local function emptyFor(id, x, y)
+        local fg, bg = Game.Fg(x, y), Game.Bg(x, y)
+        if fg == nil or Game.Tree(x, y) then return false end
+        if Game.LayerOf(id) == "bg" then return bg == 0 end
+        return fg == 0
+    end
+
+    local function waitGap(sec, since)
+        local gap = math.max(Game.Cooldown() + 0.01, tonumber(sec) or 0.22)
+        local rest = gap - (os.clock() - (since or os.clock()))
+        if rest > 0.002 then task.wait(rest) end
+    end
+
+    local function backToAnchor(anchor, token)
+        local me = Game.Me()
+        if not me then return false end
+        if math.floor(me.y) ~= anchor.y then return false end
+        if math.abs(me.x - (anchor.x + 0.5)) <= 0.3 then return true end
+        if not Collect.RowClear(anchor.y, math.floor(me.x), anchor.x) then return false end
+        Game.WalkToX(anchor.x + 0.5, 3, function() return not live(token) end)
+        return math.abs(me.x - (anchor.x + 0.5)) <= 0.4
+    end
+
+    -- Setelah memecah: pungut yang dalam jangkauan dari tempat berdiri, lalu datangi yang lebih jauh
+    -- (server menolak collect lebih dari ~1 tile). Jalan hanya kalau Collect drops / Auto Collect nyala.
+    local function collectAfterBreak(anchor, token)
+        local cx, cy = anchor.x + 0.5, anchor.y + 0.5
+        local t0 = os.clock()
+        repeat
+            Collect.Sweep()
+            task.wait(0.1)
+        -- minimal 0.25 dtk: drop dari server baru muncul sesaat setelah block pecah
+        until not live(token) or os.clock() - t0 > 0.5
+            or (os.clock() - t0 > 0.25 and Collect.CountNear(cx, cy, Priv.PICK_RANGE) == 0)
+        if (Config.farmTake or Collect.on) and live(token) and Collect.CountNear(cx, cy, COLLECT_RANGE + 0.5) > 0 then
+            Farm.status = "Collecting drops"
+            Collect.Fetch(cx, anchor.y, COLLECT_RANGE, function() return not live(token) end, Farm.skipDrop)
+            backToAnchor(anchor, token)
+        end
+    end
+
+    local function FarmLoop(token, anchor)
+        while live(token) do
+            if not Game.InWorld() or Game.WorldName() ~= anchor.world then
+                Farm.status = "World changed, stopped"
+                break
+            end
+            local offsets = activeOffsets()
+            if #offsets == 0 then
+                Farm.status = "Select tiles in the 5x5 grid first"
+                Notify("Auto Farm: select at least 1 tile in the 5x5 grid.")
+                break
+            end
+            local px, py = Game.Tile()
+            if not px then break end
+            if py ~= anchor.y or math.abs(px - anchor.x) > 0 then
+                if not backToAnchor(anchor, token) then
+                    Farm.status = "Moved away from the farm spot, stopped"
+                    Notify("Auto Farm stopped: your character left the farm spot.")
+                    break
+                end
+            end
+
+            local mode = Config.farmMode
+            local doPlace, doBreak = mode ~= "Break saja", mode ~= "Place saja"
+            local id = Config.farmPlaceId
+            local acted, outOfBlock = false, false
+
+            local tiles = {}
+            for _, o in ipairs(offsets) do
+                local tx, ty = anchor.x + o.dx, anchor.y + o.dy
+                if Game.InBounds(tx, ty) then tiles[#tiles + 1] = { x = tx, y = ty } end
+            end
+
+            if doPlace then
+                Farm.status = "Placing " .. Game.ItemName(id)
+                for _, t in ipairs(tiles) do
+                    if not live(token) then break end
+                    if emptyFor(id, t.x, t.y) then
+                        if Game.Count(id) <= 0 then outOfBlock = true; break end
+                        local t0 = os.clock()
+                        if Game.Use(t.x, t.y, id) then
+                            Farm.stats.placed += 1
+                            acted = true
+                        end
+                        waitGap(Config.farmPlaceMs / 1000, t0)
+                    end
+                end
+            end
+
+            local broke = false
+            if doBreak and live(token) then
+                Farm.status = "Breaking"
+                for _, t in ipairs(tiles) do
+                    if not live(token) then break end
+                    local hits = 0
+                    while live(token) and breakTarget(t.x, t.y) and hits < MAX_HITS do
+                        local t0 = os.clock()
+                        local before = breakTarget(t.x, t.y)
+                        Game.Punch(t.x, t.y)
+                        hits += 1
+                        acted = true
+                        waitGap(Config.farmDelay, t0)
+                        if breakTarget(t.x, t.y) ~= before then
+                            Farm.stats.broken += 1
+                            broke = true
+                        end
+                    end
+                end
+            end
+
+            if broke and Config.farmTake and live(token) then
+                task.wait(0.25)   -- tunggu drop dari server
+                collectAfterBreak(anchor, token)
+            end
+
+            if doPlace and Game.Count(id) <= 0 then outOfBlock = true end
+            if not acted then
+                if outOfBlock then
+                    Farm.status = Game.ItemName(id) .. " ran out"
+                    Notify("Auto Farm stopped: out of " .. Game.ItemName(id) .. ".")
+                    break
+                end
+                Farm.status = "Waiting"
+                task.wait(math.max(0.3, Config.farmDelay))
+            end
+            Farm.stats.cycles += 1
+        end
+    end
+
+    function Farm.Stop()
+        if not Farm.on then return true end
+        Farm.token += 1
+        Farm.on = false
+        Game.Release()
+        Farm.status = "Idle"
+        if Farm.UpdateGrid then pcall(Farm.UpdateGrid) end
+        return true
+    end
+
+    function Farm.Start()
+        if Farm.on then return true end
+        if not Game.App() then
+            Notify("Game data not found yet. Wait until you are in a world.")
+            return false
+        end
+        if not Game.InWorld() then
+            Notify("Enter a world first.")
+            return false
+        end
+        if Config.farmMode ~= "Break saja" and (type(Config.farmPlaceId) ~= "number" or Config.farmPlaceId <= 0) then
+            Notify("Pick a block for Auto Farm first.")
+            return false
+        end
+        local x, y, facing = Game.Tile()
+        local anchor = { x = x, y = y, facing = facing, world = Game.WorldName() }
+        Config.farmWorld = tostring(anchor.world or "")
+        Farm.token += 1
+        local token = Farm.token
+        Farm.on = true
+        Farm.skipDrop = {}
+        Farm.stats = { placed = 0, broken = 0, picked = 0, cycles = 0 }
+        Farm.anchor = anchor
+        Farm.status = "Running"
+        if Farm.UpdateGrid then pcall(Farm.UpdateGrid) end
+        task.spawn(function()
+            -- Berdiri di tengah tile: drop petak kiri & kanan sama-sama hanya selangkah
+            pcall(backToAnchor, anchor, token)
+            local ok, err = pcall(FarmLoop, token, anchor)
+            Game.Release()
+            if not ok then
+                warn("[ANCHHub] Auto Farm error: " .. tostring(err))
+                Farm.status = "Error: " .. tostring(err)
+            end
+            if Farm.token == token then
+                Farm.on = false
+                if Farm.status == "Running" then Farm.status = "Idle" end
+                if Farm.UpdateGrid then pcall(Farm.UpdateGrid) end
+                if RefreshHub then RefreshHub() end
+            end
+        end)
+        return true
+    end
+
+    ------------------------------------------------------------------ grid 5x5 (disalin dari GrowBlox)
+    function Farm.OpenGrid(show)
+        if Farm.GridGui and Farm.GridGui.Parent then
+            if show == nil then show = not Farm.GridGui.Enabled end
+            Farm.GridGui.Enabled = show
+            return
+        end
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "ANCHGridGui"
+        sg.ResetOnSpawn = false
+        sg.IgnoreGuiInset = true
+        sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        sg.DisplayOrder = 999
+        sg.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+        Farm.GridGui = sg
+
+        local CELL, GAP, RAD = 38, 4, 2
+        local side = RAD * 2 + 1
+        local gridSize = side * CELL + (side - 1) * GAP
+        local COLOR_OFF = Color3.fromRGB(48, 48, 60)
+        local COLOR_ON = Color3.fromRGB(46, 160, 90)
+        local COLOR_ME = Color3.fromRGB(60, 110, 220)
+
+        local Panel = Instance.new("Frame", sg)
+        Panel.Size = UDim2.fromOffset(gridSize + 20, gridSize + 96)
+        Panel.Position = UDim2.fromOffset(24, 90)
+        Panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+        Panel.BorderSizePixel = 0
+        Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
+        Instance.new("UIStroke", Panel).Color = Color3.fromRGB(48, 255, 106)
+
+        local Title = Instance.new("TextLabel", Panel)
+        Title.Size = UDim2.new(1, -44, 0, 28)
+        Title.Position = UDim2.fromOffset(10, 4)
+        Title.BackgroundTransparency = 1
+        Title.Font = Enum.Font.GothamBold
+        Title.TextSize = 12
+        Title.TextXAlignment = Enum.TextXAlignment.Left
+        Title.TextColor3 = Color3.fromRGB(235, 235, 245)
+        Title.Text = "ANCH Grid (Farm)"
+        Title.Active = true
+
+        local CloseBtn = Instance.new("TextButton", Panel)
+        CloseBtn.Size = UDim2.fromOffset(24, 24)
+        CloseBtn.Position = UDim2.new(1, -30, 0, 6)
+        CloseBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 75)
+        CloseBtn.Text = "X"
+        CloseBtn.Font = Enum.Font.GothamBold
+        CloseBtn.TextSize = 12
+        CloseBtn.TextColor3 = Color3.new(1, 1, 1)
+        Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
+        CloseBtn.MouseButton1Click:Connect(function() sg.Enabled = false end)
+
+        local Holder = Instance.new("Frame", Panel)
+        Holder.Size = UDim2.fromOffset(gridSize, gridSize)
+        Holder.Position = UDim2.fromOffset(10, 36)
+        Holder.BackgroundTransparency = 1
+
+        local StartBtn = Instance.new("TextButton", Panel)
+        StartBtn.Size = UDim2.new(1, -20, 0, 30)
+        StartBtn.Position = UDim2.new(0, 10, 1, -54)
+        StartBtn.Font = Enum.Font.GothamBold
+        StartBtn.TextSize = 13
+        StartBtn.TextColor3 = Color3.new(1, 1, 1)
+        Instance.new("UICorner", StartBtn).CornerRadius = UDim.new(0, 8)
+        StartBtn.MouseButton1Click:Connect(function()
+            if Session.SetFeature then Session.SetFeature("autofarm", not Farm.on) end
+        end)
+
+        local cells = {}
+        Farm.UpdateGrid = function()
+            for key, btn in pairs(cells) do
+                btn.BackgroundColor3 = Config.farmGrid[key] and COLOR_ON or COLOR_OFF
+            end
+            StartBtn.Text = Farm.on and "STOP FARM" or "START FARM"
+            StartBtn.BackgroundColor3 = Farm.on and Color3.fromRGB(200, 60, 60) or COLOR_ON
+        end
+
+        for row = 0, side - 1 do
+            for col = 0, side - 1 do
+                local dx, dy = col - RAD, row - RAD
+                local key = dx .. "," .. dy
+                local btn = Instance.new("TextButton", Holder)
+                btn.Size = UDim2.fromOffset(CELL, CELL)
+                btn.Position = UDim2.fromOffset(col * (CELL + GAP), row * (CELL + GAP))
+                btn.Font = Enum.Font.GothamBold
+                btn.TextSize = 11
+                btn.TextColor3 = Color3.new(1, 1, 1)
+                Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+                if dx == 0 and dy == 0 then
+                    btn.Text = "ME"
+                    btn.BackgroundColor3 = COLOR_ME
+                    btn.AutoButtonColor = false
+                else
+                    -- Petak 3x3 di sekitar ME: drop-nya cukup diambil dengan satu langkah pendek
+                    local near = math.abs(dx) <= 1 and math.abs(dy) <= 1
+                    btn.Text = near and "•" or ""
+                    cells[key] = btn
+                    btn.MouseButton1Click:Connect(function()
+                        Config.farmGrid[key] = (not Config.farmGrid[key]) or nil
+                        if Config.farmGrid[key] and not near then
+                            Notify("This tile is more than 1 tile away, so its drops need a longer walk. Tiles marked • only need a short step.", "Auto Farm", 5)
+                        end
+                        SaveConfig()
+                        Farm.UpdateGrid()
+                    end)
+                end
+            end
+        end
+
+        local ClearBtn = Instance.new("TextButton", Panel)
+        ClearBtn.Size = UDim2.new(1, -20, 0, 18)
+        ClearBtn.Position = UDim2.new(0, 10, 1, -22)
+        ClearBtn.BackgroundTransparency = 1
+        ClearBtn.Font = Enum.Font.Gotham
+        ClearBtn.TextSize = 12
+        ClearBtn.TextColor3 = Color3.fromRGB(180, 180, 195)
+        ClearBtn.Text = "Clear Selection"
+        ClearBtn.MouseButton1Click:Connect(function()
+            Config.farmGrid = {}
+            SaveConfig()
+            Farm.UpdateGrid()
+        end)
+
+        local dragging, dragStart, startPos
+        Title.InputBegan:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                dragging, dragStart, startPos = true, inp.Position, Panel.Position
+                inp.Changed:Connect(function()
+                    if inp.UserInputState == Enum.UserInputState.End then dragging = false end
+                end)
+            end
+        end)
+        trackConn(UserInputService.InputChanged:Connect(function(inp)
+            if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+                local d = inp.Position - dragStart
+                Panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+
+        Farm.UpdateGrid()
+        sg.Enabled = show ~= false
+    end
+end)() end
+----------------------------------------------------------------------
+-- AUTO COLLECT (jalan ke drop di baris kaki, pungut, kembali)
+----------------------------------------------------------------------
+-- Server game hanya menerima "collect" untuk drop dalam ~1 tile dari posisi karakter (diukur:
+-- 0,94 tile diterima, 1,27 ditolak). Sedot jarak jauh tidak mungkin tanpa memalsukan posisi, dan itu tidak dilakukan.
+-- Jadi drop yang lebih jauh didatangi dengan berjalan; begitu dalam jangkauan, "collect" dikirim
+-- langsung (tidak menunggu giliran pungut milik game).
+do (function()
+    local RESEND = 0.35        -- detik sebelum drop yang sama dikirim ulang
+    local BUDGET_MAX = 20      -- sama dengan game: maksimal 20 collect per detik
+    local budget, lastAt = BUDGET_MAX, os.clock()
+    local sentAt = {}          -- dropId -> os.clock() terakhir dikirim
+    local sentDrop = {}        -- dropId -> {item, n} untuk menghitung hasil
+
+    local function dist(me, d)
+        return math.sqrt((d.x - me.x) ^ 2 + (d.y - me.y) ^ 2)
+    end
+
+    -- Hitung drop yang hilang setelah kita kirim "collect" = terpungut
+    local function settle()
+        local drops = Game.Drops()
+        for id, info in pairs(sentDrop) do
+            if drops[id] == nil then
+                sentDrop[id], sentAt[id] = nil, nil
+                Collect.picked += 1
+                Collect.items[info.item] = (Collect.items[info.item] or 0) + (tonumber(info.n) or 1)
+                if Farm.on then Farm.stats.picked += 1 end
+            elseif os.clock() - (sentAt[id] or 0) > 10 then
+                sentDrop[id], sentAt[id] = nil, nil
+            end
+        end
+    end
+
+    -- Satu sapuan: kirim "collect" untuk drop dalam jarak sedot. Mengembalikan jumlah yang dikirim.
+    function Collect.Sweep(range)
+        local me = Game.Me()
+        if not (me and type(me.x) == "number") or me.dead then return 0 end
+        local now = os.clock()
+        budget = math.min(BUDGET_MAX, budget + (now - lastAt) * BUDGET_MAX)
+        lastAt = now
+        settle()
+        range = math.min(range or Priv.PICK_RANGE, Priv.PICK_RANGE)
+        local list = {}
+        for id, d in pairs(Game.Drops()) do
+            if type(d) == "table" and type(d.x) == "number" and now - (sentAt[id] or -1e9) >= RESEND then
+                local r = dist(me, d)
+                if r <= range then list[#list + 1] = { id = id, d = d, r = r } end
+            end
+        end
+        table.sort(list, function(a, b) return a.r < b.r end)
+        local n = 0
+        for _, e in ipairs(list) do
+            if budget < 1 then break end
+            budget -= 1
+            sentAt[e.id] = now
+            sentDrop[e.id] = { item = e.d.item, n = e.d.n }
+            Game.Send("collect", e.id)
+            n += 1
+        end
+        return n
+    end
+
+    -- Jumlah drop yang masih ada dalam jarak r dari titik (cx, cy)
+    function Collect.CountNear(cx, cy, r)
+        local n = 0
+        for _, d in pairs(Game.Drops()) do
+            if type(d) == "table" and type(d.x) == "number" and math.abs(d.x - cx) <= r and math.abs(d.y - cy) <= r then
+                n += 1
+            end
+        end
+        return n
+    end
+
+    -- Jalur jalan kaki di baris y tidak terhalang block padat
+    function Collect.RowClear(y, x1, x2)
+        local a, b = math.min(x1, x2), math.max(x1, x2)
+        for x = a, b do
+            local fg = Game.Fg(x, y)
+            if fg == nil or Game.IsSolid(fg) then return false end
+        end
+        return true
+    end
+
+    -- Legit: datangi drop di sekitar (cx, row) sejauh maks `reach` tile, tanpa melompat.
+    -- Tidak kembali ke titik awal; pemanggil yang mengurus. stopFn() true = batal.
+    function Collect.Walk(cx, row, reach, stopFn, skip)
+        skip = skip or {}
+        local picked = 0
+        for _ = 1, 8 do
+            if stopFn and stopFn() then break end
+            Collect.Sweep()
+            local best, bestD
+            for id, d in pairs(Game.Drops()) do
+                if type(d) == "table" and type(d.x) == "number" and not skip[id] then
+                    local dx, dy = d.x - cx, d.y - (row + 0.5)
+                    if math.abs(dx) <= reach and math.abs(dy) <= 1.2 then
+                        if not bestD or math.abs(dx) < bestD then best, bestD = d, math.abs(dx) end
+                    end
+                end
+            end
+            if not best then break end
+            if not Collect.RowClear(row, math.floor(cx), math.floor(best.x)) then
+                skip[best.id] = true
+            else
+                Collect.status = "Walking to " .. Game.ItemName(best.item)
+                Game.WalkToX(best.x, 2.5, stopFn)
+                local t0 = os.clock()
+                while Game.Drops()[best.id] and os.clock() - t0 < 0.8 do
+                    Collect.Sweep()
+                    task.wait(0.05)
+                end
+                if Game.Drops()[best.id] then skip[best.id] = true else picked += 1 end
+            end
+        end
+        return picked
+    end
+
+    -- Mode Teleport: lompat ke tiap drop dalam `reach` tile (maks Priv.MAX_JUMP) dari titik awal,
+    -- pungut, lalu kembali ke titik awal. Posisi game ditentukan client (app.me); game menarik balik
+    -- lompatan > ~3 tile, jadi drop yang lebih jauh tidak diambil di mode ini.
+    function Collect.Hop(reach, stopFn, skip)
+        skip = skip or {}
+        local app = Game.App()
+        local me = app and app.me
+        if not (me and type(me.x) == "number") or me.dead then return 0 end
+        local hx, hy = me.x, me.y
+        local picked = 0
+        for _ = 1, 12 do
+            if stopFn and stopFn() then break end
+            Collect.Sweep()
+            local best, bestD
+            for id, d in pairs(Game.Drops()) do
+                if type(d) == "table" and type(d.x) == "number" and not skip[id] then
+                    local r = math.sqrt((d.x - hx) ^ 2 + (d.y - hy) ^ 2)
+                    local fg = Game.Fg(math.floor(d.x), math.floor(d.y))
+                    if r <= math.min(reach + 0.5, Priv.MAX_JUMP) and not (fg and Game.IsSolid(fg)) and (not bestD or r < bestD) then
+                        best, bestD = d, r
+                    end
+                end
+            end
+            if not best then break end
+            Collect.status = "Teleporting to " .. Game.ItemName(best.item)
+            local t0 = os.clock()
+            repeat
+                me.x, me.y, me.vx, me.vy = best.x, best.y, 0, 0
+                task.wait(0.05)
+                if os.clock() - t0 > 0.1 then Collect.Sweep() end
+            until not Game.Drops()[best.id] or os.clock() - t0 > 0.6 or (stopFn and stopFn())
+            if Game.Drops()[best.id] then skip[best.id] = true else picked += 1 end
+            -- selalu kembali dulu: lompatan > ~3 tile ditarik balik game, jadi jangan lompat antar-drop
+            me.x, me.y, me.vx, me.vy = hx, hy, 0, 0
+            task.wait(0.05)
+        end
+        me.x, me.y, me.vx, me.vy = hx, hy, 0, 0
+        task.wait(0.1)
+        return picked
+    end
+
+    -- Ambil drop di sekitar sesuai mode (dipakai Auto Farm & Auto Collect)
+    function Collect.Fetch(cx, row, reach, stopFn, skip)
+        if Config.collectMode == "Teleport" then return Collect.Hop(reach, stopFn, skip) end
+        return Collect.Walk(cx, row, reach, stopFn, skip)
+    end
+
+    ------------------------------------------------------------------ fitur
+    function Collect.Stop()
+        if not Collect.on then return true end
+        Collect.on = false
+        Collect.token = (Collect.token or 0) + 1
+        Collect.status = "Idle"
+        return true
+    end
+
+    function Collect.Start()
+        if Collect.on then return true end
+        Collect.on = true
+        Collect.token = (Collect.token or 0) + 1
+        local token = Collect.token
+        Collect.status = "Running"
+        task.spawn(function()
+            local skip = {}
+            while Collect.on and Collect.token == token and alive() do
+                if not Game.InWorld() then
+                    Collect.status = "Waiting for a world"
+                    task.wait(1)
+                    continue
+                end
+                -- Saat Auto Farm jalan, Auto Farm sendiri yang mendatangi drop di sela putaran
+                if Farm.on then
+                    Collect.Sweep()
+                    Collect.status = "Working with Auto Farm"
+                    task.wait(0.1)
+                else
+                    local _, y = Game.Tile()
+                    local home = Game.Me().x
+                    local got = Collect.Fetch(home, y, Config.collectWalk,
+                        function() return not (Collect.on and Collect.token == token and alive()) or Farm.on end, skip)
+                    -- kembali ke tempat semula supaya karakter tidak "hanyut" mengikuti drop
+                    if got > 0 and Collect.RowClear(y, math.floor(Game.Me().x), math.floor(home)) then
+                        Game.WalkToX(home, 3, function() return not Collect.on or Farm.on end)
+                    end
+                    Collect.status = "Watching drops"
+                    task.wait(0.2)
+                end
+            end
+        end)
+        return true
+    end
+end)() end
+----------------------------------------------------------------------
+-- CLICK TP (klik / ketuk tile -> karakter pindah ke sana)
+----------------------------------------------------------------------
+-- Layar -> tile memakai View.screenToWorld milik game (sama dengan kursor pukul game), dengan
+-- posisi mouse dikurangi GuiInset seperti di game. Mode:
+--   "Shift + Click" : PC, tahan Shift lalu klik kiri tile
+--   "Click"         : setiap klik / ketukan (HP) memindahkan karakter
+-- Klik ke block padat = berdiri di atasnya (kalau tile di atasnya kosong).
+local ClickTp = { on = false, last = nil }
+
+do (function()
+    local GuiService = cloneref(game:GetService("GuiService"))
+    local HALF_H = 0.46   -- Config.MOVE.halfH: karakter berdiri dengan y = tile + 1 - halfH
+
+    local function view()
+        local c = Game.cache["mod.View"]
+        if c then return c end
+        local ok, v = pcall(function()
+            return require(Player.PlayerScripts:WaitForChild("SproutClient", 2):WaitForChild("View", 2))
+        end)
+        if ok and type(v) == "table" and v.screenToWorld then
+            Game.cache["mod.View"] = v
+            return v
+        end
+    end
+
+    local function free(x, y)
+        local fg = Game.Fg(x, y)
+        return fg ~= nil and not Game.IsSolid(fg)
+    end
+
+    -- Pindahkan karakter ke tile (tx, ty). true = berhasil, false = terhalang, "far" = terlalu jauh.
+    function ClickTp.To(tx, ty)
+        local app = Game.App()
+        local me = app and app.me
+        if not (me and type(me.x) == "number") or me.dead then return false end
+        if not free(tx, ty) then
+            if free(tx, ty - 1) then ty -= 1 else return false end
+        end
+        -- Game menarik balik lompatan > ~3 tile (diukur: 3 diterima, 4 ditolak). Tidak dipecah jadi
+        -- beberapa lompatan otomatis: itu sama saja mengakali batas game.
+        local nx, ny = tx + 0.5, ty + 1 - HALF_H
+        if math.sqrt((nx - me.x) ^ 2 + (ny - me.y) ^ 2) > Priv.MAX_JUMP then return "far" end
+        me.x, me.y, me.vx, me.vy = nx, ny, 0, 0
+        ClickTp.last = { tx, ty }
+        return true
+    end
+
+    local function onInput(input, processed)
+        if not (ClickTp.on and alive()) or processed then return end
+        local t = input.UserInputType
+        local touch = t == Enum.UserInputType.Touch
+        if t ~= Enum.UserInputType.MouseButton1 and not touch then return end
+        if Config.clickTpMode ~= "Click" then
+            if touch then return end
+            if not (UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)) then return end
+        end
+        if not Game.InWorld() then return end
+        if Farm.on then
+            Notify("Stop Auto Farm before using Click TP.", "Click TP", 3)
+            return
+        end
+        local sx, sy
+        if touch then
+            sx, sy = input.Position.X, input.Position.Y
+        else
+            local m = UserInputService:GetMouseLocation() - GuiService:GetGuiInset()
+            sx, sy = m.X, m.Y
+        end
+        local r = ClickTp.AtScreen(sx, sy)
+        if r == false then
+            Notify("That tile is blocked.", "Click TP", 2)
+        elseif r == "far" then
+            Notify("Too far. The game pulls you back from jumps over 3 tiles.", "Click TP", 2)
+        end
+    end
+
+    -- Titik layar (koordinat GUI, tanpa inset) -> tile -> pindah. nil = bukan tile, false = terhalang.
+    function ClickTp.AtScreen(sx, sy)
+        local V = view()
+        if not V then return nil end
+        local ok, wx, wy = pcall(V.screenToWorld, sx, sy)
+        if not (ok and type(wx) == "number" and type(wy) == "number") then return nil end
+        local tx, ty = math.floor(wx), math.floor(wy)
+        if not Game.InBounds(tx, ty) then return nil end
+        return ClickTp.To(tx, ty)
+    end
+
+    function ClickTp.Start()
+        if ClickTp.on then return true end
+        if not view() then
+            Notify("Game view not found yet. Enter a world first.")
+            return false
+        end
+        ClickTp.on = true
+        ClickTp.conn = trackConn(UserInputService.InputBegan:Connect(onInput))
+        return true
+    end
+
+    function ClickTp.Stop()
+        if not ClickTp.on then return true end
+        ClickTp.on = false
+        if ClickTp.conn then pcall(function() ClickTp.conn:Disconnect() end); ClickTp.conn = nil end
+        return true
+    end
+end)() end
+----------------------------------------------------------------------
+-- ANTI-AFK (sama dengan hub GrowBlox: matikan koneksi Idled + input semu tiap 60 dtk)
+----------------------------------------------------------------------
+local Afk = { on = false }
+
+function Afk.DisableIdle()
+    if not getconnections then return end
+    pcall(function()
+        for _, conn in ipairs(getconnections(Player.Idled)) do
+            local okF, fn = pcall(function() return conn.Function end)
+            if not (okF and Afk.handler and fn == Afk.handler) then
+                if conn.Disable then pcall(function() conn:Disable() end)
+                elseif conn.Disconnect then pcall(function() conn:Disconnect() end) end
+            end
+        end
+    end)
+end
+
+function Afk.Pulse()
+    ReclaimIdentity()
+    pcall(function()
+        VirtualUser:CaptureController()
+        local cam = workspace.CurrentCamera
+        local cf = cam and cam.CFrame or CFrame.new()
+        VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+        task.wait(0.08)
+        VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+    end)
+end
+
+function Afk.Start()
+    if Afk.on then return true end
+    Afk.on = true
+    Afk.DisableIdle()
+    Afk.handler = function()
+        if Afk.on and alive() then Afk.DisableIdle(); Afk.Pulse() end
+    end
+    Afk.conn = trackConn(Player.Idled:Connect(Afk.handler))
+    task.spawn(function()
+        while Afk.on and alive() do
+            Afk.DisableIdle()
+            Afk.Pulse()
+            task.wait(60)
+        end
+    end)
+    return true
+end
+
+function Afk.Stop()
+    if not Afk.on then return true end
+    Afk.on = false
+    if Afk.conn then pcall(function() Afk.conn:Disconnect() end); Afk.conn = nil end
+    return true
+end
+----------------------------------------------------------------------
+-- AUTO FISHING (cast -> charge -> tunggu gigitan -> reel, diulang)
+----------------------------------------------------------------------
+-- Memainkan minigame lewat jalur game sendiri, tidak mengirim hasil palsu:
+--   * cast  : app.castNearby() (sama dengan tombol cast game; butuh kolam air 2x2 dalam GRID tile)
+--   * charge: meniru handler tekan FishingPanel (held/t lalu "charge"; lepas = sent lalu "cast"),
+--             dilepas saat isi CastMeter di layar masuk zona sweet
+--   * reel  : mengatur flag `holding` objek minigame tiap frame (posisi zona & ikan dibaca dari
+--             ReelPanel di layar). Simulasi FishReel game yang mencatat input; server memutar ulang.
+-- Catatan: getconnections executor tidak memberi fungsi koneksi game, jadi handler tidak dipanggil
+-- langsung; objek minigame diambil dari upvalue FishingPanel.state (debug.getupvalues).
+local Fish = { on = false, token = 0, status = "Idle", caught = 0, lost = 0, casts = 0 }
+
+do (function()
+    local RunService = cloneref(game:GetService("RunService"))
+
+    local function panel()
+        local c = Game.cache["mod.FishingPanel"]
+        if c then return c end
+        local ok, m = pcall(function()
+            return require(Player.PlayerScripts:WaitForChild("SproutClient", 2):WaitForChild("FishingPanel", 2))
+        end)
+        if ok and type(m) == "table" and m.state then Game.cache["mod.FishingPanel"] = m; return m end
+    end
+
+    -- Objek minigame aktif (u165): punya .blocker & .sent; charge punya .held, reel punya .holding
+    -- endGame (fungsi lokal FishingPanel) ikut dicari supaya meter charge ditutup seperti aslinya.
+    local endGame
+    local function current()
+        local P = panel()
+        if not P then return nil end
+        local found
+        for _, v in pairs(debug.getupvalues(P.state)) do
+            if type(v) == "table" and rawget(v, "blocker") ~= nil and rawget(v, "sent") ~= nil then found = v end
+            if not endGame and type(v) == "function" then
+                local ok, name = pcall(debug.info, v, "n")
+                if ok and name == "endGame" then endGame = v end
+            end
+        end
+        return found
+    end
+
+    local function findGui(name)
+        local pg = Player:FindFirstChildOfClass("PlayerGui")
+        return pg and pg:FindFirstChild(name, true)
+    end
+
+    local function baitLeft()
+        local ok, mod = pcall(function() return require(game:GetService("ReplicatedStorage").Sprout.Content.Fishing) end)
+        if not (ok and mod and mod.BAITS) then return 1 end
+        local n = 0
+        for _, b in pairs(mod.BAITS) do n += Game.Count(b.id) end
+        return n
+    end
+
+    local function waitFor(fn, timeout, live)
+        local t0 = os.clock()
+        while live() and os.clock() - t0 < timeout do
+            local v = fn()
+            if v then return v end
+            task.wait(0.05)
+        end
+    end
+
+    -- Fase charge
+    local function doCharge(app, cur, live)
+        local meter = waitFor(function() return findGui("CastMeter") end, 2, live)
+        if not meter then return false end
+        local fill, sweet
+        for _, ch in ipairs(meter:GetChildren()) do
+            if ch:IsA("Frame") then
+                if ch.ZIndex == 53 then fill = ch elseif ch.ZIndex == 54 then sweet = ch end
+            end
+        end
+        local s1, s2 = 0.45, 0.6
+        if sweet then
+            s2 = 1 - sweet.Position.Y.Scale
+            s1 = s2 - sweet.Size.Y.Scale
+        end
+        local tol = math.max(0.01, (s2 - s1) * 0.25)
+        cur.held, cur.t = true, 0
+        app.send("fishReel", "charge")
+        local t0 = os.clock()
+        while live() and not cur.sent and os.clock() - t0 < 6 do
+            RunService.RenderStepped:Wait()
+            local p = fill and fill.Size.Y.Scale or 0
+            if p >= s1 + tol and p <= s2 - tol then break end
+        end
+        if not cur.sent then
+            cur.sent = true
+            app.send("fishReel", "cast")
+            task.delay(0.35, function() if endGame then pcall(endGame) end end)
+        end
+        return true
+    end
+
+    -- Fase reel: zona didorong ke arah ikan, dengan perkiraan kecepatan zona
+    local function doReel(cur, live)
+        local zone = waitFor(function() return findGui("ReelZone") end, 2, live)
+        if not zone then return nil end
+        local track = zone.Parent
+        local needle
+        for _, ch in ipairs(track:GetChildren()) do
+            if ch.Name == "FishNeedle" then needle = ch; break end   -- yang pertama = ikan asli (kedua = umpan "decoy")
+        end
+        if not needle then return nil end
+        local lastX, lastT, v = zone.Position.X.Scale, os.clock(), 0
+        while live() and not cur.sent and zone.Parent do
+            RunService.RenderStepped:Wait()
+            local x, now = zone.Position.X.Scale, os.clock()
+            local dt = now - lastT
+            if dt > 0 then v = v * 0.5 + ((x - lastX) / dt) * 0.5 end
+            lastX, lastT = x, now
+            local center = x + zone.Size.X.Scale / 2 + v * 0.22
+            cur.holding = needle.Position.X.Scale > center
+        end
+        cur.holding = false
+        -- hasil dibaca dari teks panel ("GOT IT!" / "PERFECT CATCH!" / "IT GOT AWAY..." / "TOO HEAVY")
+        task.wait(0.1)
+        local panelGui = findGui("ReelPanel")
+        if panelGui then
+            for _, d in ipairs(panelGui:GetDescendants()) do
+                if d:IsA("TextLabel") then
+                    local t = d.Text
+                    if t:find("GOT IT") or t:find("CATCH") then return "win" end
+                    if t:find("AWAY") or t:find("SNAPPED") then return "lose" end
+                end
+            end
+        end
+        return "done"
+    end
+
+    function Fish.Stop()
+        if not Fish.on then return true end
+        Fish.on = false
+        Fish.token += 1
+        Fish.status = "Idle"
+        local cur = current()
+        if cur and rawget(cur, "holding") ~= nil then cur.holding = false end
+        return true
+    end
+
+    function Fish.Start()
+        if Fish.on then return true end
+        if not (debug and debug.getupvalues) then
+            Notify("Your executor lacks debug.getupvalues needed for Auto Fishing.")
+            return false
+        end
+        if not panel() then
+            Notify("Fishing panel not found. Enter a world first.")
+            return false
+        end
+        Fish.on = true
+        Fish.token += 1
+        local token = Fish.token
+        local function live() return Fish.on and Fish.token == token and alive() end
+        Fish.status = "Starting"
+        task.spawn(function()
+            while live() do
+                local app = Game.App()
+                if not (app and Game.InWorld()) then
+                    Fish.status = "Waiting for a world"
+                    task.wait(1)
+                    continue
+                end
+                if Farm.on then
+                    Fish.status = "Paused: Auto Farm is running"
+                    task.wait(1)
+                    continue
+                end
+                if not app.fishing and baitLeft() <= 0 then
+                    Fish.status = "Out of bait"
+                    Notify("Auto Fishing stopped: out of bait.", "Auto Fishing", 5)
+                    break
+                end
+                if not app.fishing then
+                    Fish.status = "Casting"
+                    pcall(app.castNearby)
+                    if not waitFor(function() return app.fishing end, 2.5, live) then
+                        Fish.status = "No water to cast into (needs a 2x2 pool within 3 tiles)"
+                        task.wait(3)
+                        continue
+                    end
+                    Fish.casts += 1
+                end
+                local cur = current()
+                if cur and rawget(cur, "held") ~= nil and not cur.sent then
+                    Fish.status = "Charging"
+                    doCharge(app, cur, live)
+                elseif cur and rawget(cur, "holding") ~= nil and not cur.sent then
+                    Fish.status = "Reeling"
+                    local r = doReel(cur, live)
+                    if r == "win" then Fish.caught += 1 elseif r == "lose" then Fish.lost += 1 end
+                    waitFor(function() local c = current(); return not (c and c == cur) end, 3, live)
+                else
+                    Fish.status = "Waiting for a bite"
+                    task.wait(0.1)
+                end
+            end
+            if Fish.token == token then
+                Fish.on = false
+                if Fish.status ~= "Out of bait" then Fish.status = "Idle" end
+                if RefreshHub then RefreshHub() end
+            end
+        end)
+        return true
+    end
+end)() end
+----------------------------------------------------------------------
+-- FEATURES REGISTRY
+----------------------------------------------------------------------
+-- Semua nyala/mati fitur lewat SetFeature: gate tier, notifikasi, dan simpan sesi di satu tempat.
+local Features = {
+    autofarm = { label = "Auto Farm", get = function() return Farm.on end, set = function(on) return on and Farm.Start() or Farm.Stop() end,
+        -- Farm terikat ke tile di world tertentu: jangan dipulihkan di world lain
+        canRestore = function() return Game.WorldName() == Config.farmWorld end },
+    autocollect = { label = "Auto Collect", get = function() return Collect.on end, set = function(on) return on and Collect.Start() or Collect.Stop() end },
+    clicktp = { label = "Click TP", get = function() return ClickTp.on end, set = function(on) return on and ClickTp.Start() or ClickTp.Stop() end },
+    autofish = { label = "Auto Fishing", get = function() return Fish.on end, set = function(on) return on and Fish.Start() or Fish.Stop() end },
+    antiafk = { label = "Anti-AFK", get = function() return Afk.on end, set = function(on) return on and Afk.Start() or Afk.Stop() end },
+}
+
+local RefreshHub
+
+local function SetFeature(key, on)
+    local feature = Features[key]
+    if not feature then return end
+    if on and not Gate.FeatureAllowed(key) then
+        return Gate.Deny(feature.label)
+    end
+    feature.set(on)
+    if feature.get() == on then
+        Notify(feature.label .. (on and " enabled." or " disabled."))
+        Config.session[key] = on or nil
+        SaveConfig()
+    end
+    if RefreshHub then RefreshHub() end
+end
+
+-- Akses dari luar (uji lewat executor, perintah chat nanti)
+Session.SetFeature = SetFeature
+Session.Features = Features
+Session.Stats = Stats
+Session.Config = Config
+Session.Feat = { Farm = Farm, Collect = Collect, Afk = Afk, ClickTp = ClickTp, Fish = Fish }
+Session.Game = Game
+----------------------------------------------------------------------
+-- MAIN GUI: NAVY UI (disalin dari hub GrowBlox: helper, jendela, toast, komponen)
+----------------------------------------------------------------------
+-- RefreshHub dipanggil fitur setelah statusnya berubah; menyegarkan Navy UI.
+RefreshHub = function()
+    if Session.UI and Session.UI.Refresh then pcall(Session.UI.Refresh) end
+end
+
+-- Dasar navy kaca berlapis + aksen Royal. Satu jendela untuk PC (sidebar berlabel) & HP (rail ikon).
+-- Diperkecil -> bar HUD. Notify -> toast. Right Shift = buka/tutup (di HP: × mengecilkan jadi bar HUD).
+do (function()
+    local TweenService = game:GetService("TweenService")
+    local UI = { page = "cmd", minimized = false, built = {}, refreshers = {}, hist = { gems = {}, broken = {} } }
+    Session.UI = UI
+
+    local rgb = Color3.fromRGB
+    local T = {
+        -- Navy pekat; aksen indigo tenang. "white" = biru pucat lembut (dulu putih murni: lapisan
+        -- permukaan & tombol utama lilac-hampir-putih terlalu kontras di atas navy).
+        glass = rgb(9, 15, 32), glass2 = rgb(13, 22, 44), deep = rgb(5, 9, 20), well = rgb(4, 9, 20),
+        white = rgb(200, 214, 245), line = rgb(120, 150, 220),
+        fg = rgb(226, 232, 246), dim = rgb(138, 151, 186), muted = rgb(96, 110, 148),
+        a1 = rgb(112, 124, 232), a2 = rgb(150, 160, 236), a3 = rgb(84, 140, 224), ink = rgb(14, 18, 40),
+        p1 = rgb(76, 92, 206), p2 = rgb(100, 82, 198),
+        ok = rgb(80, 196, 150), bad = rgb(232, 112, 132),
+        dirtA = rgb(141, 91, 58), dirtB = rgb(127, 81, 51), dirtC = rgb(150, 99, 63),
+        grass = rgb(47, 138, 70), grassHi = rgb(70, 176, 95),
+        rockA = rgb(62, 69, 86), rockB = rgb(53, 59, 75), corridor = rgb(11, 20, 40), slot = rgb(26, 35, 64),
+    }
+    local LINE_T = 0.88    -- garis tipis: biru @12%
+    local SURF_T = 0.95    -- permukaan terangkat: putih @5%
+
+    local function mkFont(fam, w)
+        local ok, f = pcall(Font.new, "rbxasset://fonts/families/" .. fam .. ".json", w)
+        return ok and f or nil
+    end
+    local FN = {
+        title = mkFont("Montserrat", Enum.FontWeight.SemiBold), titleB = mkFont("Montserrat", Enum.FontWeight.Bold),
+        reg = mkFont("BuilderSans", Enum.FontWeight.Regular), med = mkFont("BuilderSans", Enum.FontWeight.Medium),
+        semi = mkFont("BuilderSans", Enum.FontWeight.SemiBold),
+        mono = mkFont("RobotoMono", Enum.FontWeight.Regular), monoMed = mkFont("RobotoMono", Enum.FontWeight.Medium),
+        monoB = mkFont("RobotoMono", Enum.FontWeight.SemiBold),
+    }
+    local ICON = {
+        house = 98755624629571, layers = 81973586053257, factory = 102170024318039, wheat = 85261952080359,
+        wrench = 112148279212860, settings = 80758916183665, gem = 112904952151156, map = 95107167260947,
+        minus = 118026365011536, x = 110786993356448, chevron = 92473583511724, refresh = 138133190015277,
+        grid = 70419024781206, sprout = 100091687832508, shovel = 102465000512056, plus = 111774323017047,
+        square = 86304921356806, play = 135609604299893,
+    }
+    local GLOW_IMG = "rbxassetid://6014261993"
+
+    ------------------------------------------------------------------ helpers
+    local function mk(class, props, parent)
+        local o = Instance.new(class)
+        for k, v in pairs(props or {}) do o[k] = v end
+        if parent then o.Parent = parent end
+        return o
+    end
+    local function corner(o, r) return mk("UICorner", { CornerRadius = (r == "pill") and UDim.new(1, 0) or UDim.new(0, r) }, o) end
+    local function line(o, tr, color, th)
+        return mk("UIStroke", { Color = color or T.line, Transparency = tr or LINE_T, Thickness = th or 1,
+            ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+    end
+    local function grad(o, c0, c1, rot, t0, t1)
+        local g = mk("UIGradient", { Color = ColorSequence.new(c0, c1), Rotation = rot or 0 }, o)
+        if t0 or t1 then g.Transparency = NumberSequence.new(t0 or 0, t1 or 0) end
+        return g
+    end
+    local function pad(o, t, r, b, l)
+        return mk("UIPadding", { PaddingTop = UDim.new(0, t), PaddingRight = UDim.new(0, r or t),
+            PaddingBottom = UDim.new(0, b or t), PaddingLeft = UDim.new(0, l or r or t) }, o)
+    end
+    local function vlist(o, gap, align)
+        return mk("UIListLayout", { Padding = UDim.new(0, gap or 8), SortOrder = Enum.SortOrder.LayoutOrder,
+            HorizontalAlignment = align or Enum.HorizontalAlignment.Left }, o)
+    end
+    local function hlist(o, gap, valign)
+        return mk("UIListLayout", { Padding = UDim.new(0, gap or 8), FillDirection = Enum.FillDirection.Horizontal,
+            SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = valign or Enum.VerticalAlignment.Center }, o)
+    end
+    local function text(parent, str, size, face, color, props)
+        local l = mk("TextLabel", { BackgroundTransparency = 1, Text = str or "", TextSize = size or 14,
+            TextColor3 = color or T.fg, TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Center }, parent)
+        local f = FN[face or "reg"]
+        if f then l.FontFace = f else l.Font = Enum.Font.Gotham end
+        for k, v in pairs(props or {}) do l[k] = v end
+        return l
+    end
+    local function icon(parent, name, size, color, props)
+        local im = mk("ImageLabel", { BackgroundTransparency = 1, Image = "rbxassetid://" .. tostring(ICON[name] or ICON.square),
+            ImageColor3 = color or T.dim, Size = UDim2.fromOffset(size or 16, size or 16), ScaleType = Enum.ScaleType.Fit }, parent)
+        for k, v in pairs(props or {}) do im[k] = v end
+        return im
+    end
+    local function surface(parent, props, radius)
+        local f = mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = SURF_T }, parent)
+        for k, v in pairs(props or {}) do f[k] = v end
+        corner(f, radius or 16)
+        line(f)
+        return f
+    end
+    -- Cahaya lembut: gambar bayangan 9-slice yang diwarnai aksen
+    local function glow(parent, color, tr, props)
+        local g = mk("ImageLabel", { BackgroundTransparency = 1, Image = GLOW_IMG, ImageColor3 = color, ImageTransparency = tr or 0.6,
+            ScaleType = Enum.ScaleType.Slice, SliceCenter = Rect.new(49, 49, 450, 450), ZIndex = 0 }, parent)
+        for k, v in pairs(props or {}) do g[k] = v end
+        return g
+    end
+    local EASE = Enum.EasingStyle.Quint
+    local function tw(o, t, props, style)
+        if not o or not o.Parent then return end
+        if Config.uiAnim == false then
+            for k, v in pairs(props) do pcall(function() o[k] = v end) end
+            return
+        end
+        local x = TweenService:Create(o, TweenInfo.new(t, style or EASE, Enum.EasingDirection.Out), props)
+        x:Play()
+        return x
+    end
+    local function btnBase(parent, props)
+        local b = mk("TextButton", { AutoButtonColor = false, Text = "", BorderSizePixel = 0 }, parent)
+        for k, v in pairs(props or {}) do b[k] = v end
+        return b
+    end
+    local function fmtNum(n)
+        local s = tostring(math.floor(tonumber(n) or 0))
+        local neg = s:sub(1, 1) == "-"
+        if neg then s = s:sub(2) end
+        return (neg and "-" or "") .. (s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
+    end
+    local function fmtDur(sec)
+        sec = math.max(0, math.floor(sec or 0))
+        if sec >= 3600 then return string.format("%dh %02dm", sec // 3600, (sec % 3600) // 60) end
+        return string.format("%dm %02ds", sec // 60, sec % 60)
+    end
+    local function hexOf(c) return string.format("#%02X%02X%02X", c.R * 255, c.G * 255, c.B * 255) end
+    local function dim(s) return '<font color="' .. hexOf(T.dim) .. '">' .. s .. "</font>" end
+    local function mono(s) return '<font face="RobotoMono">' .. s .. "</font>" end
+
+    ------------------------------------------------------------------ layout mode
+    local function vpSize()
+        local cam = workspace.CurrentCamera
+        return cam and cam.ViewportSize or Vector2.new(1280, 720)
+    end
+    local function isCompact()
+        local mode = Config.uiLayout or "Auto"
+        if mode == "Mobile" then return true end
+        if mode == "PC" then return false end
+        local vp = vpSize()
+        return (UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled) or vp.X < 760 or vp.Y < 470
+    end
+
+    ------------------------------------------------------------------ toast
+    local Gui = mk("ScreenGui", { Name = "ANCHNavyUI", ResetOnSpawn = false, IgnoreGuiInset = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 950 })
+    Gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+    Session.NavyGui = Gui
+
+    local ToastStack = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -16, 1, -16), Size = UDim2.fromOffset(330, 400), ZIndex = 50 }, Gui)
+    local tsl = vlist(ToastStack, 8, Enum.HorizontalAlignment.Right)
+    tsl.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    local toastN = 0
+    function UI.Toast(msg, kind)
+        toastN += 1
+        local color = (kind == "bad" and T.bad) or (kind == "ok" and T.ok) or T.a1
+        local holder = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY,
+            LayoutOrder = toastN, ZIndex = 51 }, ToastStack)
+        local t = mk("Frame", { BackgroundColor3 = rgb(14, 26, 52), BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 0),
+            AutomaticSize = Enum.AutomaticSize.XY, Position = UDim2.fromOffset(0, 10), ZIndex = 51 }, holder)
+        corner(t, 14)
+        local st = line(t, 1, color, 1)
+        pad(t, 12, 16, 12, 14)
+        hlist(t, 10)
+        local dot = mk("Frame", { Size = UDim2.fromOffset(8, 8), BackgroundColor3 = color, BackgroundTransparency = 1, ZIndex = 52 }, t)
+        corner(dot, 2)
+        local l = text(t, tostring(msg), 14, "reg", T.fg, { AutomaticSize = Enum.AutomaticSize.XY, TextWrapped = true,
+            ZIndex = 52, Size = UDim2.fromOffset(0, 0), TextTransparency = 1 })
+        mk("UISizeConstraint", { MaxSize = Vector2.new(280, 200) }, l)
+        tw(t, 0.35, { Position = UDim2.fromOffset(0, 0), BackgroundTransparency = 0.03 })
+        tw(l, 0.35, { TextTransparency = 0 }); tw(dot, 0.35, { BackgroundTransparency = 0 }); tw(st, 0.35, { Transparency = 0.6 })
+        task.delay(3.2, function()
+            if not holder.Parent then return end
+            tw(t, 0.25, { BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 10) })
+            tw(l, 0.25, { TextTransparency = 1 }); tw(dot, 0.25, { BackgroundTransparency = 1 }); tw(st, 0.25, { Transparency = 1 })
+            task.delay(0.27, function() holder:Destroy() end)
+        end)
+    end
+
+    ------------------------------------------------------------------ jendela
+    local Root, Win, Content, Side, Ind, MetaL, HUD
+    local navBtns, pages = {}, {}
+    local PAGES = {
+        { id = "cmd", name = "Dashboard", icon = "house" },
+        { id = "farm", name = "Farming", icon = "grid" },
+        { id = "set", name = "Settings", icon = "settings" },
+    }
+    local Builders = {}
+    local compact = false
+    local S = {}
+
+    local function setNavVisual(id, instant)
+        for pid, b in pairs(navBtns) do
+            local on = pid == id
+            if compact then
+                tw(b.btn, 0.2, { BackgroundTransparency = on and 0.8 or 1 })
+            end
+            tw(b.icon, 0.2, { ImageColor3 = on and T.a2 or T.dim })
+            tw(b.label, 0.2, { TextColor3 = on and T.fg or T.dim })
+        end
+        local b = navBtns[id]
+        if b and Ind and not compact then
+            local y = b.btn.AbsolutePosition.Y - Side.AbsolutePosition.Y
+            local props = { Position = UDim2.new(0, 12, 0, y), Size = UDim2.new(1, -24, 0, b.btn.AbsoluteSize.Y) }
+            if instant then Ind.Position, Ind.Size = props.Position, props.Size else tw(Ind, 0.45, props) end
+            Ind.Visible = true
+        end
+    end
+
+    function UI.Show(id)
+        UI.page = id
+        for pid, p in pairs(pages) do p.Visible = (pid == id) end
+        local p = pages[id]
+        if p and not UI.built[id] and Builders[id] then
+            UI.built[id] = true
+            local ok, err = pcall(Builders[id], p)
+            if not ok then
+                text(p, "This page could not load: " .. tostring(err), 13, "reg", T.bad, { Size = UDim2.new(1, 0, 0, 40), TextWrapped = true })
+            end
+        end
+        if p then
+            p.Position = UDim2.fromOffset(0, 10)
+            tw(p, 0.4, { Position = UDim2.fromOffset(0, 0) })
+        end
+        setNavVisual(id)
+        pcall(UI.Refresh)
+    end
+
+    local function makePage(id)
+        local p = mk("ScrollingFrame", { BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1),
+            CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4,
+            ScrollBarImageColor3 = T.a1, ScrollBarImageTransparency = 0.5, ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false }, Content)
+        pad(p, S.pagePad - 4, S.pagePad, S.pagePad + 8, S.pagePad)
+        vlist(p, S.blockGap)
+        pages[id] = p
+        return p
+    end
+
+    local function dragify(handle, target)
+        local dragging, start, startPos
+        handle.InputBegan:Connect(function(inp)
+            local t = inp.UserInputType
+            if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+                dragging, start, startPos = true, inp.Position, target.Position
+                inp.Changed:Connect(function()
+                    if inp.UserInputState == Enum.UserInputState.End then dragging = false end
+                end)
+            end
+        end)
+        trackConn(UserInputService.InputChanged:Connect(function(inp)
+            if not dragging then return end
+            local t = inp.UserInputType
+            if t == Enum.UserInputType.MouseMovement or t == Enum.UserInputType.Touch then
+                local d = inp.Position - start
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+                -- Tandai "baru saja digeser" supaya tombol di dalamnya tidak ikut terklik saat dilepas
+                if d.Magnitude > 6 then target:SetAttribute("DraggedAt", os.clock()) end
+            end
+        end))
+    end
+
+    local function iconButton(parent, name, order, cb)
+        local sz = S.iconBtn
+        local b = btnBase(parent, { Size = UDim2.fromOffset(sz, sz), BackgroundColor3 = T.white, BackgroundTransparency = 0.96, LayoutOrder = order })
+        corner(b, 10)
+        local st = line(b)
+        local im = icon(b, name, 16, T.dim, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+        b.MouseEnter:Connect(function() tw(b, 0.15, { BackgroundTransparency = 0.91 }); tw(im, 0.15, { ImageColor3 = T.fg }); tw(st, 0.15, { Transparency = 0.82 }) end)
+        b.MouseLeave:Connect(function() tw(b, 0.15, { BackgroundTransparency = 0.96 }); tw(im, 0.15, { ImageColor3 = T.dim }); tw(st, 0.15, { Transparency = LINE_T }) end)
+        b.MouseButton1Click:Connect(cb)
+        return b
+    end
+
+    -- Logo: tile 2x2 gelap di atas ubin bergradasi Royal
+    -- Ikon skrip: foto (square) diunduh sekali, disimpan di workspace executor, lalu dipakai lewat
+    -- getcustomasset. Ditampilkan dengan sudut membulat; kalau gagal, crest gradien tetap tampil.
+    local ICON_URL, ICON_FILE = "https://i.ibb.co.com/hF89qqDQ/me.jpg", "ANCHHub_Icon.jpg"
+    UI.iconImgs = UI.iconImgs or {}
+    local function showIcon(img)
+        if UI.iconId and img and img.Parent then
+            img.Image = UI.iconId
+            img.Visible = true
+            local hold = img.Parent:FindFirstChild("CrestTiles")
+            if hold then hold.Visible = false end
+        end
+    end
+    local function iconImage(parent, radius)
+        local img = mk("ImageLabel", { Name = "Icon", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+            ScaleType = Enum.ScaleType.Crop, Visible = false, ZIndex = 3 }, parent)
+        if radius then corner(img, radius) else mk("UICorner", { CornerRadius = UDim.new(1, 0) }, img) end
+        table.insert(UI.iconImgs, img)
+        showIcon(img)
+        return img
+    end
+    if not UI.iconLoading and not UI.iconId then
+        UI.iconLoading = true
+        task.spawn(function()
+            if type(getcustomasset) ~= "function" or type(isfile) ~= "function" or type(writefile) ~= "function" then return end
+            local have = select(2, pcall(isfile, ICON_FILE)) == true
+            if not have then
+                local ok, data = pcall(function() return game:HttpGet(ICON_URL) end)
+                -- Simpan hanya kalau benar-benar JPEG/PNG (bukan halaman error HTML)
+                if ok and type(data) == "string" and #data > 1000
+                    and (data:byte(1) == 255 and data:byte(2) == 216 or data:sub(2, 4) == "PNG") then
+                    have = pcall(writefile, ICON_FILE, data)
+                end
+            end
+            if not have then return end
+            local ok, id = pcall(getcustomasset, ICON_FILE)
+            if ok and type(id) == "string" and id ~= "" then
+                UI.iconId = id
+                for _, img in ipairs(UI.iconImgs) do showIcon(img) end
+            end
+        end)
+    end
+
+    local function crest(parent, size, props)
+        local c = mk("Frame", { Size = UDim2.fromOffset(size, size), BackgroundColor3 = T.white }, parent)
+        corner(c, math.floor(size * 0.32))
+        mk("UIGradient", { Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, T.a2), ColorSequenceKeypoint.new(0.6, T.a1),
+            ColorSequenceKeypoint.new(1, rgb(110, 84, 200)) }), Rotation = 60 }, c)
+        local q = math.floor(size * 0.22)
+        local gap = math.max(2, math.floor(size * 0.06))
+        local holder = mk("Frame", { Name = "CrestTiles", BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.fromOffset(q * 2 + gap, q * 2 + gap) }, c)
+        for i = 0, 3 do
+            local s = mk("Frame", { BackgroundColor3 = T.ink, BackgroundTransparency = (i == 1 or i == 2) and 0.55 or 0,
+                Size = UDim2.fromOffset(q, q), Position = UDim2.fromOffset((i % 2) * (q + gap), (i // 2) * (q + gap)) }, holder)
+            corner(s, 2)
+        end
+        iconImage(c, math.floor(size * 0.32))
+        for k, v in pairs(props or {}) do c[k] = v end
+        return c
+    end
+
+    function UI.Build()
+        if Root then Root:Destroy() end
+        table.clear(navBtns); table.clear(pages); table.clear(UI.built); table.clear(UI.refreshers)
+        UI.pulses = {}
+        compact = isCompact()
+        S = compact and {
+            head = 52, side = 68, pagePad = 16, blockGap = 12, row = 44, ctrl = 40, iconBtn = 36, groupPad = 14, title = 19,
+        } or {
+            head = 62, side = 200, pagePad = 22, blockGap = 16, row = 40, ctrl = 34, iconBtn = 34, groupPad = 16, title = 22,
+        }
+        local vp = vpSize()
+        local W, H
+        if compact then
+            W = math.clamp(math.floor(vp.X - 24), 320, 800)
+            H = math.clamp(math.floor(vp.Y - 24), 240, 540)
+        else
+            W = math.clamp(math.floor(vp.X - 80), 640, 920)
+            H = math.clamp(math.floor(vp.Y - 100), 400, 600)
+        end
+
+        Root = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(W, H), AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5), Visible = UI.open ~= false and not UI.minimized }, Gui)
+        local rootScale = mk("UIScale", { Scale = math.clamp(tonumber(Config.uiScale) or 1, 0.7, 1.4) }, Root)
+        glow(Root, Color3.new(0, 0, 0), 0.6, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 12), Size = UDim2.new(1, 64, 1, 64) })
+        glow(Root, T.a1, 0.9, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0), Size = UDim2.new(1, 40, 1, 40) })
+
+        Win = mk("Frame", { BackgroundColor3 = T.white, Size = UDim2.fromScale(1, 1), ClipsDescendants = true }, Root)
+        corner(Win, compact and 16 or 22)
+        grad(Win, T.glass2, T.glass, 90)
+        local ws = line(Win, 0, T.white, 1.2)
+        mk("UIGradient", { Rotation = 35,
+            Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, T.a1), ColorSequenceKeypoint.new(0.35, T.a1),
+                ColorSequenceKeypoint.new(0.6, T.glass2), ColorSequenceKeypoint.new(1, T.a3) }),
+            Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.5), NumberSequenceKeypoint.new(0.35, 0.72),
+                NumberSequenceKeypoint.new(0.6, 0.95), NumberSequenceKeypoint.new(1, 0.7) }) }, ws)
+
+        -- Header
+        local Head = mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = 0.97, Size = UDim2.new(1, 0, 0, S.head), Active = true }, Win)
+        grad(Head, T.white, T.white, 90, 0.95, 1)
+        mk("Frame", { BackgroundColor3 = T.line, BackgroundTransparency = LINE_T, BorderSizePixel = 0,
+            Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1) }, Head)
+        local cs = compact and 32 or 38
+        local cr = crest(Head, cs, { Position = UDim2.new(0, compact and 14 or 18, 0.5, -cs // 2) })
+        glow(cr, T.a1, 0.75, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 4), Size = UDim2.new(1, 36, 1, 36), ZIndex = 0 })
+        local nameX = (compact and 14 or 18) + cs + 12
+        text(Head, 'ANCH Hub  <font size="11" color="#8A97BA">v' .. HUB_VERSION .. '</font>', compact and 15 or 16, "title", T.fg,
+            { Position = UDim2.new(0, nameX, 0.5, compact and -17 or -19), Size = UDim2.fromOffset(220, 20), RichText = true })
+        local live = mk("Frame", { Size = UDim2.fromOffset(7, 7), Position = UDim2.new(0, nameX, 0.5, compact and 7 or 8), BackgroundColor3 = T.ok }, Head)
+        corner(live, 2)
+        UI.live = live
+        MetaL = text(Head, "", 12, "mono", T.dim, { Position = UDim2.new(0, nameX + 14, 0.5, compact and 3 or 4),
+            Size = UDim2.new(1, -(nameX + 14) - 190, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd })
+        local right = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5),
+            Position = UDim2.new(1, -(compact and 10 or 14), 0.5, 0), Size = UDim2.fromOffset(0, S.iconBtn), AutomaticSize = Enum.AutomaticSize.X }, Head)
+        local rl = hlist(right, 8)
+        rl.HorizontalAlignment = Enum.HorizontalAlignment.Right
+        local gem = mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = SURF_T, Size = UDim2.fromOffset(0, S.iconBtn),
+            AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 }, right)
+        corner(gem, "pill"); line(gem); pad(gem, 0, 14, 0, 12)
+        hlist(gem, 8)
+        icon(gem, "gem", 15, T.a2, { LayoutOrder = 1 })
+        UI.gemL = text(gem, "-", 13, "monoMed", T.fg, { Size = UDim2.fromOffset(0, S.iconBtn), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+        iconButton(right, "minus", 2, function() UI.SetMinimized(true) end)
+        iconButton(right, "x", 3, function() UI.SetOpen(false) end)
+        dragify(Head, Root)
+
+        -- Sidebar / rail
+        Side = mk("Frame", { BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.86, Position = UDim2.fromOffset(0, S.head),
+            Size = UDim2.new(0, S.side, 1, -S.head) }, Win)
+        mk("Frame", { BackgroundColor3 = T.line, BackgroundTransparency = LINE_T, BorderSizePixel = 0,
+            Position = UDim2.new(1, -1, 0, 0), Size = UDim2.new(0, 1, 1, 0) }, Side)
+        Ind = mk("Frame", { BackgroundColor3 = T.white, Visible = false, ZIndex = 1 }, Side)
+        corner(Ind, 12)
+        grad(Ind, T.a1, T.a1, 0, 0.78, 0.94)
+        line(Ind, 0.6, T.a1)
+        local bar = mk("Frame", { BackgroundColor3 = T.white, Size = UDim2.new(0, 3, 0.52, 0), Position = UDim2.new(0, 0, 0.24, 0), ZIndex = 2 }, Ind)
+        corner(bar, 2)
+        grad(bar, T.a2, T.a1, 90)
+        -- HP landscape bisa lebih pendek dari 7 menu: rail digulir
+        local navHolder = compact and mk("ScrollingFrame", { BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), ZIndex = 2,
+            ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y }, Side)
+            or mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 2 }, Side)
+        -- Padding bawah menyisakan ruang untuk kartu akun (jendela pendek: menu tidak ketiban)
+        pad(navHolder, compact and 10 or 14, compact and 8 or 12, compact and 58 or 78, compact and 8 or 12)
+        vlist(navHolder, compact and 6 or 4, compact and Enum.HorizontalAlignment.Center or Enum.HorizontalAlignment.Left)
+        for i, pg in ipairs(PAGES) do
+            local b = btnBase(navHolder, { BackgroundColor3 = T.a1, BackgroundTransparency = 1, LayoutOrder = i, ZIndex = 3,
+                Size = compact and UDim2.fromOffset(52, 50) or UDim2.new(1, 0, 0, 42) })
+            corner(b, 12)
+            local ic, lb
+            if compact then
+                ic = icon(b, pg.icon, 19, T.dim, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8), ZIndex = 4 })
+                lb = text(b, (pg.name:match("^(%S+)")), 11, "med", T.dim, { Size = UDim2.new(1, 0, 0, 12),
+                    Position = UDim2.fromOffset(0, 31), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 4 })
+            else
+                ic = icon(b, pg.icon, 18, T.dim, { Position = UDim2.new(0, 14, 0.5, -9), ZIndex = 4 })
+                lb = text(b, pg.name, 14, "med", T.dim, { Position = UDim2.fromOffset(44, 0), Size = UDim2.new(1, -52, 1, 0), ZIndex = 4 })
+            end
+            b.MouseEnter:Connect(function() if UI.page ~= pg.id then tw(lb, 0.15, { TextColor3 = T.fg }); tw(ic, 0.15, { ImageColor3 = T.fg }) end end)
+            b.MouseLeave:Connect(function() if UI.page ~= pg.id then tw(lb, 0.15, { TextColor3 = T.dim }); tw(ic, 0.15, { ImageColor3 = T.dim }) end end)
+            navBtns[pg.id] = { btn = b, icon = ic, label = lb }
+            b.MouseButton1Click:Connect(function() UI.Show(pg.id) end)
+        end
+        -- Kartu akun di kiri bawah: username Roblox + key + tier. Di HP rail-nya cuma selebar ikon,
+        -- jadi yang tampil hanya lencana tier (detailnya ada di halaman Settings).
+        do
+            local free = Gate.IsFree()
+            local uname, keyTxt, extra = Gate.AccountLines()
+            local acc = mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = SURF_T, AnchorPoint = Vector2.new(0.5, 1),
+                Position = UDim2.new(0.5, 0, 1, compact and -10 or -12), ZIndex = 3,
+                Size = compact and UDim2.new(0, 40, 0, 40) or UDim2.new(1, -20, 0, 58) }, Side)
+            corner(acc, 12); line(acc)
+            if compact then
+                text(acc, free and "F" or "P", 15, "monoB", free and T.dim or T.a2,
+                    { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+            else
+                pad(acc, 8, 10, 8, 10)
+                local tier = mk("Frame", { BackgroundColor3 = free and T.white or T.a1, BackgroundTransparency = free and 0.9 or 0.78,
+                    Size = UDim2.fromOffset(0, 16), AutomaticSize = Enum.AutomaticSize.X }, acc)
+                corner(tier, "pill"); line(tier, 0.6, free and T.line or T.a1); pad(tier, 0, 6, 0, 6)
+                text(tier, Gate.Label(), 9, "monoB", free and T.dim or T.a2,
+                    { Size = UDim2.fromOffset(0, 16), AutomaticSize = Enum.AutomaticSize.X })
+                text(acc, uname, 12, "semi", T.fg, { Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 14),
+                    TextTruncate = Enum.TextTruncate.AtEnd })
+                local k = text(acc, keyTxt, 10, "mono", T.muted, { Position = UDim2.fromOffset(0, 32), Size = UDim2.new(1, 0, 0, 12),
+                    TextTruncate = Enum.TextTruncate.AtEnd })
+                if extra ~= "" then
+                    k.Text = keyTxt .. "  ·  " .. extra
+                end
+                UI.accKey = k
+            end
+            UI.sideFoot = nil
+        end
+
+        Content = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(S.side, S.head),
+            Size = UDim2.new(1, -S.side, 1, -S.head), ClipsDescendants = true }, Win)
+        for _, pg in ipairs(PAGES) do makePage(pg.id) end
+
+        if Config.uiAnim ~= false and Root.Visible then
+            local target = rootScale.Scale
+            rootScale.Scale = target * 0.96
+            Root.Position = UDim2.new(0.5, 0, 0.5, 12)
+            tw(rootScale, 0.45, { Scale = target })
+            tw(Root, 0.45, { Position = UDim2.fromScale(0.5, 0.5) })
+        end
+        task.defer(function()
+            UI.Show(UI.page or "cmd")
+            task.wait()
+            setNavVisual(UI.page or "cmd", true)
+        end)
+    end
+
+    ------------------------------------------------------------------ komponen dasar
+    local C = {}
+    UI.C = C
+    local function refresher(fn) table.insert(UI.refreshers, fn); pcall(fn) end
+
+    function C.Header(p, title, sub)
+        local f = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 0 }, p)
+        vlist(f, 4)
+        text(f, title, S.title, "title", T.fg, { Size = UDim2.new(1, 0, 0, S.title + 6), LayoutOrder = 1 })
+        if sub then
+            local subL = text(f, type(sub) == "string" and sub or "", 14, "reg", T.dim, { Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 2,
+                TextTruncate = Enum.TextTruncate.AtEnd })
+            if type(sub) == "function" then refresher(function() subL.Text = sub() end) end
+        end
+        return f
+    end
+
+    function C.Group(p, title, order, startClosed)
+        local g = surface(p, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order or 1 }, 16)
+        vlist(g, 0)
+        local head = btnBase(g, { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, compact and 50 or 46), LayoutOrder = 0 })
+        text(head, title, 15, "title", T.fg, { Position = UDim2.fromOffset(S.groupPad, 0), Size = UDim2.new(1, -56, 1, 0) })
+        local chev = icon(head, "chevron", 16, T.dim, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -S.groupPad, 0.5, 0) })
+        local body = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            LayoutOrder = 1, Visible = not startClosed }, g)
+        pad(body, 0, S.groupPad, 8, S.groupPad)
+        vlist(body, 0)
+        chev.Rotation = startClosed and 0 or 90
+        head.MouseButton1Click:Connect(function()
+            body.Visible = not body.Visible
+            tw(chev, 0.3, { Rotation = body.Visible and 90 or 0 })
+        end)
+        return body
+    end
+
+    local function optRow(parent, title, desc, order)
+        local row = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            LayoutOrder = order or 1 }, parent)
+        pad(row, 10, 0, 10, 0)
+        mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = 0.95, BorderSizePixel = 0,
+            Position = UDim2.new(0, 0, 0, -10), Size = UDim2.new(1, 0, 0, 1) }, row)
+        local tb = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -120, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, row)
+        vlist(tb, 2)
+        text(tb, title, 14, "med", T.fg, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 1 })
+        if desc then
+            text(tb, desc, 12, "reg", T.dim, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 2 })
+        end
+        return row, tb
+    end
+
+    -- Toggle Royal: jalur bergradasi lilac->periwinkle saat aktif, kenop putih
+    local function switch(parent, Wd, Hd, props)
+        local sw = btnBase(parent, { Size = UDim2.fromOffset(Wd, Hd), BackgroundColor3 = T.white, BackgroundTransparency = 0.9 })
+        for k, v in pairs(props or {}) do sw[k] = v end
+        corner(sw, "pill")
+        local g = grad(sw, T.a1, T.a3, 0); g.Enabled = false
+        local knob = mk("Frame", { Size = UDim2.fromOffset(Hd - 6, Hd - 6), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = rgb(128, 142, 180) }, sw)
+        corner(knob, "pill")
+        local ks = mk("UIStroke", { Color = Color3.new(0, 0, 0), Transparency = 0.75, Thickness = 1 }, knob)
+        local function paint(on, instant)
+            g.Enabled = on
+            local props2 = { Position = UDim2.fromOffset(on and (Wd - Hd + 3) or 3, 3) }
+            if instant then knob.Position = props2.Position else tw(knob, 0.3, props2) end
+            sw.BackgroundTransparency = on and 0 or 0.9
+            knob.BackgroundColor3 = on and T.white or rgb(128, 142, 180)
+            ks.Transparency = on and 0.85 or 0.75
+        end
+        return sw, paint
+    end
+
+    -- Lencana "PRO": menandai baris fitur premium di akun free. Fiturnya tetap terlihat lengkap,
+    -- hanya tidak bisa dinyalakan.
+    local function proBadge(parent)
+        local b = mk("Frame", { BackgroundColor3 = T.a1, BackgroundTransparency = 0.82, Size = UDim2.fromOffset(0, 18),
+            AutomaticSize = Enum.AutomaticSize.X, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), ZIndex = 4 }, parent)
+        corner(b, "pill"); line(b, 0.55, T.a1); pad(b, 0, 7, 0, 7)
+        text(b, "PRO", 10, "monoB", T.a2, { Size = UDim2.fromOffset(0, 18), AutomaticSize = Enum.AutomaticSize.X })
+        return b
+    end
+
+    function C.Toggle(parent, o)
+        local row, tb = optRow(parent, o.title, o.desc, o.order)
+        local Wd, Hd = compact and 50 or 44, compact and 30 or 26
+        local locked = o.locked and true or false
+        if locked then
+            local badge = proBadge(row)
+            badge.Position = UDim2.new(1, 0, 0.5, 0)
+            tb.Size = UDim2.new(1, -(Wd + 54), 0, 0)
+            local sw0, paint0 = switch(row, Wd, Hd, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -46, 0.5, 0) })
+            paint0(false, true)
+            sw0.BackgroundTransparency = 0.96
+            local hit0 = btnBase(row, { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 3 })
+            local function deny() Gate.Deny(o.title) end
+            sw0.MouseButton1Click:Connect(deny)
+            hit0.MouseButton1Click:Connect(deny)
+            for _, lb in ipairs(tb:GetChildren()) do
+                if lb:IsA("TextLabel") then lb.TextTransparency = 0.45 end
+            end
+            return sw0
+        end
+        local sw, paint = switch(row, Wd, Hd, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0) })
+        tb.Size = UDim2.new(1, -(Wd + 16), 0, 0)
+        local hit = btnBase(row, { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 2 })
+        local state = o.get() and true or false
+        paint(state, true)
+        local function flip()
+            pcall(o.set, not (o.get() and true or false))
+            local real = o.get() and true or false
+            state = real
+            paint(real)
+            UI.Toast(o.title .. (real and " on" or " off"), real and "ok" or nil)
+        end
+        sw.MouseButton1Click:Connect(flip)
+        hit.MouseButton1Click:Connect(flip)
+        refresher(function()
+            local v = o.get() and true or false
+            if v ~= state then state = v; paint(v) end
+        end)
+        return sw
+    end
+
+    function C.Slider(parent, o)
+        local row, tb = optRow(parent, o.title, o.desc, o.order)
+        tb.Size = UDim2.new(1, 0, 0, 0)
+        local holder = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, compact and 36 or 28), LayoutOrder = 3 }, tb)
+        local val = text(holder, "", 13, "monoMed", T.a2, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+            Size = UDim2.fromOffset(60, 20), TextXAlignment = Enum.TextXAlignment.Right })
+        local track = btnBase(holder, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0),
+            Size = UDim2.new(1, -76, 0, compact and 32 or 24), BackgroundTransparency = 1 })
+        local rail = mk("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 6),
+            BackgroundColor3 = T.white, BackgroundTransparency = 0.9 }, track)
+        corner(rail, "pill")
+        local fill = mk("Frame", { BackgroundColor3 = T.white, Size = UDim2.fromScale(0, 1) }, rail)
+        corner(fill, "pill"); grad(fill, T.a1, T.a3, 0)
+        local ks = compact and 22 or 16
+        local knob = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5),
+            Size = UDim2.fromOffset(ks, ks), BackgroundColor3 = T.white, ZIndex = 3 }, track)
+        corner(knob, "pill"); line(knob, 0.3, T.a1, 2)
+        local step = o.step or 1
+        local function show(v)
+            local a = math.clamp((v - o.min) / (o.max - o.min), 0, 1)
+            fill.Size = UDim2.fromScale(a, 1)
+            knob.Position = UDim2.fromScale(a, 0.5)
+            val.Text = o.fmt and o.fmt(v) or tostring(v)
+        end
+        local cur = tonumber(o.get()) or o.min
+        show(cur)
+        local dragging = false
+        local function at(x)
+            local a = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+            local v = o.min + a * (o.max - o.min)
+            v = math.floor(v / step + 0.5) * step
+            v = tonumber(string.format("%.4f", v))
+            if v ~= cur then cur = v; show(v); pcall(o.set, v) end
+        end
+        track.InputBegan:Connect(function(inp)
+            local t = inp.UserInputType
+            if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+                dragging = true; at(inp.Position.X)
+                tw(knob, 0.15, { Size = UDim2.fromOffset(ks + 4, ks + 4) })
+                inp.Changed:Connect(function()
+                    if inp.UserInputState == Enum.UserInputState.End then
+                        dragging = false
+                        tw(knob, 0.2, { Size = UDim2.fromOffset(ks, ks) })
+                    end
+                end)
+            end
+        end)
+        trackConn(UserInputService.InputChanged:Connect(function(inp)
+            if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+                at(inp.Position.X)
+            end
+        end))
+        refresher(function()
+            if dragging then return end
+            local v = tonumber(o.get()) or o.min
+            if v ~= cur then cur = v; show(v) end
+        end)
+        return track
+    end
+
+    local function segmentBar(parent, order, options, fullWidth)
+        local bar = mk("Frame", { BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.75,
+            Size = fullWidth and UDim2.new(1, 0, 0, S.ctrl + 6) or UDim2.new(0, 0, 0, S.ctrl + 2),
+            AutomaticSize = fullWidth and Enum.AutomaticSize.None or Enum.AutomaticSize.X, LayoutOrder = order or 1 }, parent)
+        corner(bar, 12); line(bar); pad(bar, 3); hlist(bar, 3)
+        local btns = {}
+        for i, opt in ipairs(options) do
+            local b = btnBase(bar, { BackgroundColor3 = T.a1, BackgroundTransparency = 1, LayoutOrder = i,
+                Size = fullWidth and UDim2.new(1 / #options, -3, 1, 0) or UDim2.new(0, 0, 1, 0),
+                AutomaticSize = fullWidth and Enum.AutomaticSize.None or Enum.AutomaticSize.X })
+            corner(b, 9)
+            if not fullWidth then pad(b, 0, 12, 0, 12) end
+            local st = line(b, 0.55, T.a1); st.Enabled = false
+            local l = text(b, opt, 13, "med", T.dim, { Size = fullWidth and UDim2.fromScale(1, 1) or UDim2.fromScale(0, 1),
+                AutomaticSize = fullWidth and Enum.AutomaticSize.None or Enum.AutomaticSize.X,
+                TextXAlignment = fullWidth and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left })
+            btns[i] = { b = b, l = l, st = st, opt = opt }
+        end
+        local function paint(isOn)
+            for _, x in ipairs(btns) do
+                local on = isOn(x.opt)
+                tw(x.b, 0.2, { BackgroundTransparency = on and 0.75 or 1 })
+                tw(x.l, 0.2, { TextColor3 = on and T.fg or T.dim })
+                x.st.Enabled = on
+            end
+        end
+        return bar, btns, paint
+    end
+
+    function C.Segment(parent, o)
+        local row, tb = optRow(parent, o.title, o.desc, o.order)
+        tb.Size = UDim2.new(1, 0, 0, 0)
+        local _, btns, paint = segmentBar(tb, 3, o.options, false)
+        local function repaint() local v = o.get(); paint(function(opt) return opt == v end) end
+        for _, x in ipairs(btns) do x.b.MouseButton1Click:Connect(function() pcall(o.set, x.opt); repaint() end) end
+        repaint()
+        refresher(repaint)
+    end
+
+    function C.SubTabs(parent, order, names)
+        local _, btns, paint = segmentBar(parent, order, names, true)
+        local panes = {}
+        local function select(i)
+            paint(function(opt) return opt == names[i] end)
+            for j, pn in ipairs(panes) do pn.Visible = (i == j) end
+            local pn = panes[i]
+            if pn then pn.Position = UDim2.fromOffset(0, 8); tw(pn, 0.35, { Position = UDim2.fromOffset(0, 0) }) end
+        end
+        for i in ipairs(names) do
+            local pane = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+                LayoutOrder = (order or 1) + i, Visible = false }, parent)
+            vlist(pane, S.blockGap)
+            panes[i] = pane
+            btns[i].b.MouseButton1Click:Connect(function() select(i) end)
+        end
+        select(1)
+        return panes
+    end
+
+    -- Tombol: primary (gradasi mutiara->lilac, teks tinta), secondary (kaca), stop (mawar transparan)
+    local function styleButton(b, l, style)
+        local st = b:FindFirstChildOfClass("UIStroke")
+        local g = b:FindFirstChildOfClass("UIGradient")
+        if style == "primary" then
+            b.BackgroundColor3, b.BackgroundTransparency = Color3.new(1, 1, 1), 0
+            if g then g.Enabled = true end
+            if st then st.Enabled = true; st.Color = T.a2; st.Transparency = 0.8 end
+            l.TextColor3 = T.fg
+        elseif style == "stop" or style == "danger" then
+            b.BackgroundColor3, b.BackgroundTransparency = T.bad, 0.92
+            if g then g.Enabled = false end
+            if st then st.Enabled = true; st.Color = T.bad; st.Transparency = 0.6 end
+            l.TextColor3 = T.bad
+        else
+            b.BackgroundColor3, b.BackgroundTransparency = T.white, 0.94
+            if g then g.Enabled = false end
+            if st then st.Enabled = true; st.Color = T.line; st.Transparency = LINE_T end
+            l.TextColor3 = T.fg
+        end
+        b:SetAttribute("style", style or "secondary")
+    end
+    function C.Button(parent, o)
+        local b = btnBase(parent, { Size = o.size or UDim2.new(1, 0, 0, S.ctrl + 6), LayoutOrder = o.order or 1 })
+        corner(b, 12)
+        line(b)
+        mk("UIGradient", { Rotation = 20, Color = ColorSequence.new(T.p1, T.p2) }, b)
+        local l = text(b, o.text, 14, "semi", T.fg, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+        styleButton(b, l, o.style)
+        local sc = mk("UIScale", {}, b)
+        b.MouseEnter:Connect(function()
+            local s = b:GetAttribute("style")
+            if s == "primary" then tw(sc, 0.15, { Scale = 1.015 })
+            elseif s == "secondary" then tw(b, 0.15, { BackgroundTransparency = 0.9 }) end
+        end)
+        b.MouseLeave:Connect(function()
+            local s = b:GetAttribute("style")
+            tw(sc, 0.15, { Scale = 1 })
+            if s == "secondary" then tw(b, 0.15, { BackgroundTransparency = 0.94 }) end
+        end)
+        b.MouseButton1Down:Connect(function() tw(sc, 0.1, { Scale = 0.97 }) end)
+        b.MouseButton1Up:Connect(function() tw(sc, 0.15, { Scale = 1 }) end)
+        b.MouseButton1Click:Connect(function() if o.cb then task.spawn(o.cb) end end)
+        return b, l
+    end
+
+    function C.Buttons(parent, order, list)
+        local row = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, S.ctrl + 6), LayoutOrder = order or 1 }, parent)
+        hlist(row, 8)
+        local n = #list
+        for i, b in ipairs(list) do
+            C.Button(row, { text = b.text, style = b.style, order = i, cb = b.cb, size = UDim2.new(1 / n, -(8 * (n - 1)) / n, 1, 0) })
+        end
+        return row
+    end
+
+    function C.RunButton(parent, order, key, nameOn, nameOff, size)
+        local feat = Features[key]
+        if not Gate.FeatureAllowed(key) then
+            -- Tombol besar Start/Stop pada halaman fitur premium: tetap ada di tempatnya supaya
+            -- tata letaknya sama dengan versi premium, tapi isinya jadi penanda "Premium".
+            local b2, l2 = C.Button(parent, { text = "Premium only", style = "secondary", order = order, size = size,
+                cb = function() Gate.Deny(feat and feat.label or nameOff) end })
+            l2.TextTransparency = 0.35
+            return b2
+        end
+        local b, l = C.Button(parent, { text = nameOff, style = "primary", order = order, size = size,
+            cb = function() if feat then SetFeature(key, not feat.get()) end end })
+        refresher(function()
+            local on = feat and feat.get() and true or false
+            l.Text = on and nameOn or nameOff
+            if b:GetAttribute("style") ~= (on and "stop" or "primary") then styleButton(b, l, on and "stop" or "primary") end
+        end)
+        return b
+    end
+
+    function C.Input(parent, o)
+        local row, tb = optRow(parent, o.title, o.desc, o.order)
+        local Wd = o.width or (compact and 156 or 148)
+        tb.Size = UDim2.new(1, -(Wd + 16), 0, 0)
+        local box = mk("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+            Size = UDim2.fromOffset(Wd, S.ctrl + 2), BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.7 }, row)
+        corner(box, 10)
+        local st = line(box, 0.85)
+        local tbx = mk("TextBox", { BackgroundTransparency = 1, Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(12, 0),
+            Text = "", PlaceholderText = o.placeholder or "", PlaceholderColor3 = T.muted, TextColor3 = T.fg, TextSize = 14,
+            ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, box)
+        local f = o.numeric and FN.monoMed or FN.med
+        if f then tbx.FontFace = f end
+        local function show() if not tbx:IsFocused() then tbx.Text = tostring(o.get() or "") end end
+        show()
+        if o.locked then
+            -- Nilainya tetap kelihatan (mis. teks watermark), hanya tidak bisa diubah
+            tbx.TextEditable = false
+            tbx.TextTransparency = 0.4
+            local hit = btnBase(box, { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 3 })
+            hit.MouseButton1Click:Connect(function() Gate.Deny(o.title) end)
+            refresher(show)
+            return tbx
+        end
+        tbx.Focused:Connect(function() tw(st, 0.2, { Color = T.a1, Transparency = 0.3 }) end)
+        tbx.FocusLost:Connect(function()
+            tw(st, 0.2, { Color = T.line, Transparency = 0.85 })
+            local raw = tbx.Text
+            local v = raw
+            if o.numeric then
+                v = tonumber(raw)
+                if not v then show(); UI.Toast(o.title .. ": enter a number", "bad"); return end
+                if o.min then v = math.max(o.min, v) end
+                if o.max then v = math.min(o.max, v) end
+                if o.integer ~= false then v = math.floor(v) end
+            else
+                v = Trim(raw)
+            end
+            local ok, msg = pcall(o.set, v)
+            show()
+            if ok then UI.Toast(msg or (o.title .. " saved")) end
+        end)
+        refresher(show)
+        return tbx
+    end
+
+    function C.Status(parent, order, fn)
+        local card = surface(parent, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order or 1 }, 16)
+        pad(card, 14, S.groupPad, 14, S.groupPad)
+        local l = text(card, "", 14, "reg", T.fg, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            TextWrapped = true, RichText = true, LineHeight = 1.3, TextYAlignment = Enum.TextYAlignment.Top })
+        -- Status bawaan bot "Mati" (bahasa Indonesia) tampil sebagai "Idle"
+        refresher(function() l.Text = (fn():gsub("<b>Mati</b>", "<b>Idle</b>")) end)
+        return card
+    end
+
+    local function cfgToggle(parent, key, title, desc, order, default)
+        return C.Toggle(parent, { title = title, desc = desc, order = order, locked = not Gate.CfgAllowed(key),
+            get = function() if Config[key] == nil then return default end return Config[key] and true or false end,
+            set = function(v) Config[key] = v; SaveConfig() end })
+    end
+    -- Toggle untuk fitur di tabel Features (status nyata, lewat SetFeature)
+    local function featToggle(parent, key, title, desc, order)
+        local feat = Features[key]
+        return C.Toggle(parent, { title = title, desc = desc, order = order, locked = not Gate.FeatureAllowed(key),
+            get = function() return feat and feat.get() and true or false end,
+            set = function(v) SetFeature(key, v) end })
+    end
+
+    -- Cincin progres: 2 setengah lingkaran (UIStroke + UIGradient berbatas tajam yang diputar)
+    function C.Ring(parent, size, th)
+        local f = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(size, size) }, parent)
+        local bgc = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -th, 1, -th), Position = UDim2.fromOffset(th / 2, th / 2) }, f)
+        corner(bgc, "pill"); line(bgc, 0.92, T.white, th)
+        local halves = {}
+        for i = 1, 2 do
+            local clip = mk("Frame", { BackgroundTransparency = 1, ClipsDescendants = true,
+                Size = UDim2.new(0.5, 0, 1, 0), Position = UDim2.fromScale(i == 1 and 0.5 or 0, 0) }, f)
+            local circ = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(2, -th, 1, -th),
+                Position = UDim2.new(i == 1 and -1 or 0, th / 2, 0, th / 2) }, clip)
+            corner(circ, "pill")
+            local s = mk("UIStroke", { Color = T.white, Thickness = th, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, circ)
+            local g = mk("UIGradient", { Color = ColorSequence.new(T.a1, T.a2),
+                Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.5, 0),
+                    NumberSequenceKeypoint.new(0.501, 1), NumberSequenceKeypoint.new(1, 1) }) }, s)
+            halves[i] = g
+        end
+        local val = text(f, "0%", math.floor(size * 0.22), "monoB", T.fg, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center })
+        local cur, shown = 0, -1
+        local ring = { frame = f, label = val }
+        local function apply(q)
+            halves[1].Rotation = math.clamp(q * 360, 0, 180)
+            halves[2].Rotation = math.clamp(q * 360 - 180, 0, 180) + 180
+            halves[1].Parent.Enabled = q > 0.004
+            halves[2].Parent.Enabled = q > 0.5
+        end
+        function ring.Set(p, label)
+            p = math.clamp(tonumber(p) or 0, 0, 1)
+            local pct = math.floor(p * 100 + 0.5)
+            if Config.uiAnim ~= false and math.abs(p - cur) > 0.004 then
+                local from, fromPct, t0 = cur, math.max(0, shown), os.clock()
+                task.spawn(function()
+                    while os.clock() - t0 < 1 and f.Parent do
+                        local k = 1 - (1 - (os.clock() - t0)) ^ 4
+                        apply(from + (p - from) * k)
+                        if not label then val.Text = math.floor(fromPct + (pct - fromPct) * k + 0.5) .. "%" end
+                        task.wait()
+                    end
+                    apply(p)
+                    val.Text = label or (pct .. "%")
+                end)
+            else
+                apply(p)
+                val.Text = label or (pct .. "%")
+            end
+            cur, shown = p, pct
+        end
+        apply(0)
+        return ring
+    end
+
+    ------------------------------------------------------------------ halaman: Dashboard
+    -- Kartu fitur, grafik mini, dan label seksi disalin dari dashboard GrowBlox.
+    local BOTS = {
+        { key = "autofarm", name = "Auto Farm", icon = "grid", page = "farm",
+          desc = function() return Farm.on and tostring(Farm.status) or "Idle" end },
+        { key = "autocollect", name = "Auto Collect", icon = "gem", page = "farm",
+          desc = function() return Collect.on and string.format("%s · %d picked", tostring(Collect.status), Collect.picked) or "Idle" end },
+        { key = "clicktp", name = "Click TP", icon = "grid", page = "farm",
+          desc = function() return ClickTp.on and Config.clickTpMode or "Idle" end },
+        { key = "autofish", name = "Auto Fishing", icon = "refresh", page = "farm",
+          desc = function() return Fish.on and string.format("%s · %d caught", tostring(Fish.status), Fish.caught) or "Idle" end },
+        { key = "antiafk", name = "Anti-AFK", icon = "refresh", page = "set",
+          desc = function() return Afk.on and "Active" or "Idle" end },
+    }
+
+    local function botCard(parent, bot, order)
+        local feat = Features[bot.key]
+        local allowed = Gate.FeatureAllowed(bot.key)
+        local card = btnBase(parent, { BackgroundColor3 = T.white, BackgroundTransparency = SURF_T, LayoutOrder = order })
+        corner(card, 16)
+        local cs = line(card)
+        local tile = mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = 0.94, Size = UDim2.fromOffset(42, 42),
+            Position = UDim2.new(0, 14, 0.5, -21) }, card)
+        corner(tile, 12)
+        local ic = icon(tile, bot.icon, 20, T.dim, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+        text(card, bot.name, 15, "title", T.fg, { Position = UDim2.new(0, 68, 0.5, -19), Size = UDim2.new(1, -140, 0, 20) })
+        local d = text(card, "", 12, "mono", T.dim, { Position = UDim2.new(0, 68, 0.5, 2), Size = UDim2.new(1, -140, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd })
+        local Wd, Hd = compact and 50 or 44, compact and 30 or 26
+        local sw, paint = switch(card, Wd, Hd, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), ZIndex = 3 })
+        if not allowed then
+            -- Kartu premium di akun free: lencana PRO menggantikan switch, kartunya tetap bisa
+            -- diklik untuk membuka halamannya (biar user lihat isi fiturnya)
+            sw.Visible = false
+            local badge = mk("Frame", { BackgroundColor3 = T.a1, BackgroundTransparency = 0.82, Size = UDim2.fromOffset(0, 20),
+                AutomaticSize = Enum.AutomaticSize.X, AnchorPoint = Vector2.new(1, 0.5),
+                Position = UDim2.new(1, -14, 0.5, 0), ZIndex = 4 }, card)
+            corner(badge, "pill"); line(badge, 0.55, T.a1); pad(badge, 0, 8, 0, 8)
+            text(badge, "PRO", 10, "monoB", T.a2, { Size = UDim2.fromOffset(0, 20), AutomaticSize = Enum.AutomaticSize.X })
+        else
+        sw.MouseButton1Click:Connect(function() if feat then SetFeature(bot.key, not feat.get()) end end)
+        end
+        card.MouseEnter:Connect(function() tw(card, 0.2, { BackgroundTransparency = 0.92 }); tw(cs, 0.2, { Transparency = 0.8 }) end)
+        card.MouseLeave:Connect(function() tw(card, 0.2, { BackgroundTransparency = SURF_T }); tw(cs, 0.2, { Transparency = LINE_T }) end)
+        card.MouseButton1Click:Connect(function() UI.Show(bot.page) end)
+        local last
+        refresher(function()
+            local on = feat and feat.get() and true or false
+            if not allowed then
+                -- Build free tidak memuat modul premium, jadi bot.desc() bisa gagal: pakai teks tetap
+                d.Text = "Premium only"
+                return
+            end
+            d.Text = bot.desc()
+            if on ~= last then
+                local first = (last == nil)
+                last = on
+                paint(on, first)
+                tw(tile, 0.3, { BackgroundColor3 = on and T.a1 or T.white, BackgroundTransparency = on and 0.75 or 0.94 })
+                tw(ic, 0.3, { ImageColor3 = on and T.a2 or T.dim })
+            end
+        end)
+        return card
+    end
+
+    -- Grafik mini: batang bergradasi dari riwayat (sampel tiap 15 dtk)
+    local function sparkBars(parent, key, color)
+        local holder = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0),
+            Size = UDim2.new(1, 0, 0, 30) }, parent)
+        local n = 12
+        local bars = {}
+        for i = 1, n do
+            local b = mk("Frame", { BackgroundColor3 = T.white, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 1),
+                Position = UDim2.new((i - 1) / n, 1, 1, 0), Size = UDim2.new(1 / n, -2, 0, 2) }, holder)
+            corner(b, 2)
+            grad(b, color, color, 90, 0.35, 0.85)
+            bars[i] = b
+        end
+        refresher(function()
+            local h = UI.hist[key] or {}
+            local mx, mn = -math.huge, math.huge
+            for _, v in ipairs(h) do mx = math.max(mx, v); mn = math.min(mn, v) end
+            for i = 1, n do
+                local v = h[#h - n + i]
+                local hh = 2
+                if v and mx > mn then hh = 4 + math.floor(24 * (v - mn) / (mx - mn)) elseif v then hh = 14 end
+                tw(bars[i], 0.5, { Size = UDim2.new(1 / n, -2, 0, hh) })
+            end
+        end)
+    end
+
+    local function sectionLabel(p, txt, order, right)
+        local f = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 24), LayoutOrder = order }, p)
+        text(f, txt, 15, "title", T.fg, { Size = UDim2.new(1, -170, 1, 0) })
+        if right then
+            local r = text(f, "", 12, "mono", T.dim, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
+                Size = UDim2.new(0, 170, 1, 0), TextXAlignment = Enum.TextXAlignment.Right })
+            refresher(function() r.Text = right() end)
+        end
+        return f
+    end
+
+    local function sessHours() return math.max((os.clock() - (Stats.T0 or os.clock())) / 3600, 1 / 3600) end
+    local function perHour(n) return fmtNum(math.floor((n or 0) / sessHours())) .. "/hr" end
+
+    Builders.cmd = function(p)
+        C.Header(p, "Dashboard", function()
+            return string.format("Own a World · session %s", fmtDur(os.clock() - (Stats.T0 or os.clock())))
+        end)
+
+        -- 1. STATISTIK -------------------------------------------------
+        sectionLabel(p, "Your session", 1, function()
+            local on = 0
+            for _, b in ipairs(BOTS) do local f = Features[b.key]; if f and f.get() then on += 1 end end
+            return string.format("%d of %d running", on, #BOTS)
+        end)
+        local stats = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 }, p)
+        local scol = (compact and p.AbsoluteSize.X < 520) and 2 or 4
+        local sgl = mk("UIGridLayout", { CellPadding = UDim2.fromOffset(12, 12), SortOrder = Enum.SortOrder.LayoutOrder,
+            CellSize = UDim2.new(1 / scol, -(12 * (scol - 1)) / scol, 0, 96) }, stats)
+        sgl.FillDirectionMaxCells = scol
+        local function stat(label, order, histKey, color, fn, subFn, subColor)
+            local s = surface(stats, { LayoutOrder = order, ClipsDescendants = true }, 16)
+            local inner = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 2 }, s)
+            pad(inner, 12, 14, 12, 14)
+            text(inner, label, 12, "med", T.dim, { Size = UDim2.new(1, 0, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2 })
+            local v = text(inner, "-", 22, "monoB", T.fg, { Position = UDim2.fromOffset(0, 18), Size = UDim2.new(1, 0, 0, 28), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2 })
+            local sub
+            if subFn then
+                sub = text(inner, "", 11, "monoMed", subColor or T.dim, { Position = UDim2.fromOffset(0, 46), Size = UDim2.new(1, 0, 0, 14),
+                    TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2 })
+            end
+            if histKey then sparkBars(s, histKey, color) end
+            refresher(function() v.Text = fn(); if sub then sub.Text = subFn() end end)
+        end
+        stat("Gems", 1, "gems", T.a2, function() return fmtNum(Game.Gems()) end,
+            function() return string.format("+%s this session", fmtNum(Stats.GemsGained())) end, T.ok)
+        stat("World", 2, nil, nil, function() local n = Game.WorldName(); return n ~= "" and n or "-" end,
+            function()
+                local x, y = Game.Tile()
+                return x and string.format("tile %d, %d", x, y) or ""
+            end)
+        stat("Broken", 3, "broken", T.a1, function() return fmtNum(Farm.stats.broken) end,
+            function() return perHour(Farm.stats.broken) end)
+        stat("Placed", 4, nil, nil, function() return fmtNum(Farm.stats.placed) end,
+            function() return string.format("%s drops collected", fmtNum(Collect.picked)) end)
+
+        -- 2. SHORTCUT FITUR -------------------------------------------
+        sectionLabel(p, "Features", 6, function() return "tap a card to open its page" end)
+        local grid = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 7 }, p)
+        local cols = (compact and p.AbsoluteSize.X < 520) and 1 or 2
+        local gl = mk("UIGridLayout", { CellPadding = UDim2.fromOffset(12, 12), SortOrder = Enum.SortOrder.LayoutOrder,
+            CellSize = UDim2.new(1 / cols, -(12 * (cols - 1)) / cols, 0, compact and 72 or 70) }, grid)
+        gl.FillDirectionMaxCells = cols
+        for i, bot in ipairs(BOTS) do botCard(grid, bot, i) end
+    end
+    ------------------------------------------------------------------ halaman: Farming
+    -- Disalin dari halaman Farming GrowBlox (sub-tab Auto Farm); fitur lain menyusul sebagai sub-tab.
+    Builders.farm = function(p)
+        C.Header(p, "Farming", "Place and break blocks on the tiles you pick")
+        C.Status(p, 1, function()
+            local id = Config.farmPlaceId
+            local s = Farm.stats
+            local modeUi = ({ ["Place + Break"] = "Place and break", ["Break saja"] = "Break only", ["Place saja"] = "Place only" })[Config.farmMode] or Config.farmMode
+            return string.format("<b>%s</b>  %s\n%s %s %s %s\n%s %s placed · %s broken · %s collected · %s cycles",
+                Farm.on and tostring(Farm.status) or "Idle", dim(tostring(modeUi)),
+                dim("Block"), Game.ItemName(id), mono("[" .. tostring(id) .. "]"), mono("×" .. Game.Count(id)),
+                dim("This run"), mono(tostring(s.placed)), mono(tostring(s.broken)), mono(tostring(s.picked)), mono(tostring(s.cycles)))
+        end)
+        C.RunButton(p, 2, "autofarm", "Stop Auto Farm", "Start Auto Farm")
+
+        local ga = C.Group(p, "Mode", 3)
+        local modeToUi = { ["Place + Break"] = "Place and break", ["Break saja"] = "Break only", ["Place saja"] = "Place only" }
+        local uiToMode = { ["Place and break"] = "Place + Break", ["Break only"] = "Break saja", ["Place only"] = "Place saja" }
+        C.Segment(ga, { title = "Farm mode", order = 1, options = { "Place and break", "Break only", "Place only" },
+            get = function() return modeToUi[Config.farmMode] or "Place and break" end,
+            set = function(v) Config.farmMode = uiToMode[v] or "Place + Break"; SaveConfig() end })
+        C.Buttons(ga, 2, { { text = "Open the 5×5 grid", cb = function() Farm.OpenGrid() end } })
+        text(ga, "Stand where you want to farm, pick tiles around ME in the grid, then press Start. Tiles marked • (right next to you) are best: their drops are collected with one short step, then the bot steps back.", 12, "reg", T.dim,
+            { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 3 })
+
+        local gb = C.Group(p, "Block and speed", 4)
+        C.Input(gb, { title = "Block ID", numeric = true, min = 1, order = 1, placeholder = "3",
+            get = function() return Config.farmPlaceId end,
+            set = function(v) Config.farmPlaceId = v; SaveConfig(); return "Block: " .. Game.ItemName(v) .. " [" .. v .. "]" end })
+        local results = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 3 }, gb)
+        local rl = mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Wraps = true, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, results)
+        rl.HorizontalAlignment = Enum.HorizontalAlignment.Left
+        C.Input(gb, { title = "Find a block", desc = "Type a name, then pick a result", placeholder = "Dirt", order = 2,
+            get = function() return "" end,
+            set = function(q)
+                for _, c in ipairs(results:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
+                if q == "" then return "Search cleared" end
+                local res = Game.SearchItems(q, 12)
+                for i, e in ipairs(res) do
+                    local b = btnBase(results, { LayoutOrder = i, Size = UDim2.fromOffset(0, compact and 36 or 30), AutomaticSize = Enum.AutomaticSize.X,
+                        BackgroundColor3 = T.white, BackgroundTransparency = 0.95 })
+                    corner(b, "pill"); pad(b, 0, 14, 0, 14); line(b)
+                    text(b, string.format("%s  %s", e.name, mono(tostring(e.id))), 13, "med", T.fg,
+                        { Size = UDim2.fromOffset(0, compact and 36 or 30), AutomaticSize = Enum.AutomaticSize.X, RichText = true })
+                    b.MouseButton1Click:Connect(function()
+                        Config.farmPlaceId = e.id; SaveConfig()
+                        UI.Toast("Block: " .. e.name .. " [" .. e.id .. "]", "ok")
+                        UI.Refresh()
+                    end)
+                end
+                return #res > 0 and (#res .. " results") or "No block with that name"
+            end })
+        C.Slider(gb, { title = "Place delay", desc = "The game ignores actions faster than 0.2 s", order = 4, min = 200, max = 1000, step = 10,
+            get = function() return Config.farmPlaceMs or 250 end, set = function(v) Config.farmPlaceMs = v; SaveConfig() end,
+            fmt = function(v) return v .. "ms" end })
+        C.Slider(gb, { title = "Break delay", order = 5, min = 0.21, max = 1, step = 0.01,
+            get = function() return Config.farmDelay or 0.22 end, set = function(v) Config.farmDelay = v; SaveConfig() end,
+            fmt = function(v) return string.format("%.2fs", v) end })
+        cfgToggle(gb, "farmBreakBg", "Break backgrounds too", "Also breaks the background once the block in front is gone", 6, true)
+        cfgToggle(gb, "farmTake", "Collect drops", "Picks up drops after breaking. The server only accepts pickups within about 1 tile, so drops are fetched on foot along your row", 7, true)
+
+        local gc = C.Group(p, "Auto Collect", 5)
+        C.Status(gc, 0, function()
+            local top, topN = nil, 0
+            for id, n in pairs(Collect.items) do if n > topN then top, topN = id, n end end
+            return string.format("%s <b>%s</b>\n%s %s   %s %s",
+                dim("Status"), Collect.on and tostring(Collect.status) or "Idle",
+                dim("Picked"), mono(fmtNum(Collect.picked)),
+                dim("Most"), top and (Game.ItemName(top) .. " " .. mono("×" .. fmtNum(topN))) or "-")
+        end)
+        featToggle(gc, "autocollect", "Auto Collect", "Walks to drops on your row, picks them up and comes back. Works with or without Auto Farm", 1)
+        C.Segment(gc, { title = "Pickup method", order = 2, options = { "Walk", "Teleport" },
+            get = function() return Config.collectMode == "Teleport" and "Teleport" or "Walk" end,
+            set = function(v) Config.collectMode = v; SaveConfig() end })
+        text(gc, "Teleport jumps to each drop and straight back, much faster than walking. It only reaches 3 tiles (the game pulls longer jumps back) and is easier for the game to notice than walking, use it at your own risk.", 12, "reg", T.dim,
+            { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 3 })
+        C.Slider(gc, { title = "Pickup distance", desc = "The server only accepts pickups within about 1 tile, so farther drops are walked or teleported to", order = 4, min = 1, max = 8, step = 1,
+            get = function() return Config.collectWalk end, set = function(v) Config.collectWalk = v; SaveConfig() end,
+            fmt = function(v) return v .. " tiles" end })
+
+        local gf = C.Group(p, "Auto Fishing", 6)
+        C.Status(gf, 0, function()
+            return string.format("%s <b>%s</b>\n%s %s   %s %s   %s %s",
+                dim("Status"), Fish.on and tostring(Fish.status) or "Idle",
+                dim("Caught"), mono(tostring(Fish.caught)), dim("Lost"), mono(tostring(Fish.lost)),
+                dim("Casts"), mono(tostring(Fish.casts)))
+        end)
+        featToggle(gf, "autofish", "Auto Fishing", "Wear a rod, carry bait and stand within 3 tiles of a 2x2 pool of water. Casts, charges and reels for you until the bait runs out", 1)
+
+        local gt = C.Group(p, "Click TP", 7)
+        featToggle(gt, "clicktp", "Click TP", "Click a tile up to 3 tiles away to move there; the game pulls longer jumps back. Clicking a block puts you on top of it", 1)
+        C.Segment(gt, { title = "Trigger", order = 2, options = { "Shift + Click", "Click" },
+            get = function() return Config.clickTpMode == "Click" and "Click" or "Shift + Click" end,
+            set = function(v) Config.clickTpMode = v; SaveConfig() end })
+        text(gt, "Shift + Click is for PC: normal clicks still punch and place. Click teleports on every click or tap (for mobile), so the game also punches or places on that tile.", 12, "reg", T.dim,
+            { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 3 })
+    end
+    ------------------------------------------------------------------ halaman: Settings
+    -- Bagian Window & Shortcuts disalin dari halaman Settings GrowBlox.
+    Builders.set = function(p)
+        C.Header(p, "Settings", "How this window looks and behaves")
+        C.Status(p, 0, function()
+            local uname, keyTxt, left = Gate.AccountLines()
+            return string.format("%s <b>%s</b>   %s %s\n%s %s   %s %s",
+                dim("Akun"), Gate.Label(), dim("Roblox"), tostring(uname),
+                dim("Key"), mono(tostring(keyTxt)), dim("Sisa"), mono(left ~= "" and left or "-"))
+        end)
+        local g = C.Group(p, "Window", 1)
+        C.Segment(g, { title = "Layout", desc = "Auto picks PC or phone from your device", order = 1,
+            options = { "Auto", "PC", "Mobile" }, get = function() return Config.uiLayout or "Auto" end,
+            set = function(v)
+                Config.uiLayout = v; SaveConfig()
+                task.delay(0.15, function() UI.Build(); UI.Toast("Layout: " .. v) end)
+            end })
+        C.Slider(g, { title = "Window size", order = 2, min = 0.8, max = 1.3, step = 0.05,
+            get = function() return Config.uiScale or 1 end,
+            set = function(v)
+                Config.uiScale = v; SaveConfig()
+                local sc = Root and Root:FindFirstChildOfClass("UIScale")
+                if sc then sc.Scale = v end
+            end, fmt = function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end })
+        C.Toggle(g, { title = "Animations", desc = "Turn off on slow phones", order = 3,
+            get = function() return Config.uiAnim ~= false end, set = function(v) Config.uiAnim = v; SaveConfig() end })
+
+        local ga = C.Group(p, "While you're away", 2)
+        featToggle(ga, "antiafk", "Anti-AFK", "Stops Roblox from kicking you for being idle", 1)
+        C.Toggle(ga, { title = "Restore features on load", desc = "Turns back on what was running last time", order = 2,
+            get = function() return Config.autoRestore end, set = function(v) Config.autoRestore = v; SaveConfig() end })
+
+        local k = C.Group(p, "Shortcuts", 3)
+        local function keyRow(order, key, what)
+            local r = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, S.row + 4), LayoutOrder = order }, k)
+            local cap = mk("Frame", { BackgroundColor3 = T.white, BackgroundTransparency = 0.93, Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X,
+                Position = UDim2.new(0, 0, 0.5, -13) }, r)
+            corner(cap, 6); line(cap, 0.8); pad(cap, 0, 10, 0, 10)
+            text(cap, key, 12, "monoMed", T.fg, { Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X })
+            text(r, what, 14, "reg", T.dim, { Position = UDim2.fromOffset(120, 0), Size = UDim2.new(1, -120, 1, 0) })
+        end
+        keyRow(1, "Right Shift", "Show or hide this window")
+        keyRow(2, "–  button", "Shrinks the window into a bar you can drag")
+
+        C.Buttons(p, 4, {
+            { text = "Close ANCH Hub", style = "stop", cb = function() if Session.Unload then Session.Unload() end end },
+        })
+    end
+
+    ------------------------------------------------------------------ HUD (jendela diperkecil)
+    local function buildHUD()
+        if HUD then HUD:Destroy() end
+        HUD = mk("Frame", { BackgroundColor3 = rgb(10, 20, 42), BackgroundTransparency = 0.04, Size = UDim2.fromOffset(0, 52),
+            AutomaticSize = Enum.AutomaticSize.X, Position = UDim2.new(0, 16, 0, 72), Visible = UI.minimized, Active = true }, Gui)
+        corner(HUD, 16); line(HUD, 0.55, T.a1); pad(HUD, 0, 8, 0, 10)
+        hlist(HUD, 10)
+        local ring = C.Ring(HUD, 36, 5)
+        ring.frame.LayoutOrder = 1
+        ring.label.TextSize = 0
+        UI.hudRing = ring
+        -- Foto bulat di tengah cincin progres
+        local hole = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.fromOffset(24, 24), ZIndex = 3 }, ring.frame)
+        iconImage(hole, nil)
+        local tf = mk("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 }, HUD)
+        vlist(tf, 0).VerticalAlignment = Enum.VerticalAlignment.Center
+        UI.hudL = text(tf, "ANCH Hub", 13, "semi", T.fg, { Size = UDim2.fromOffset(0, 18), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 1 })
+        UI.hudS = text(tf, "", 11, "mono", T.dim, { Size = UDim2.fromOffset(0, 16), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2 })
+        local stop = btnBase(HUD, { Size = UDim2.fromOffset(36, 36), BackgroundColor3 = T.bad, BackgroundTransparency = 0.88, LayoutOrder = 3 })
+        corner(stop, 10); line(stop, 0.5, T.bad)
+        mk("Frame", { BackgroundColor3 = T.bad, Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) }, stop)
+        -- Stop dari bar HUD butuh 2 ketukan (dalam 2 dtk) dan klik yang mengakhiri geseran bar diabaikan.
+        -- Dulu 1 klik langsung mematikan: menggeser bar mulai dari tombol ini ikut dihitung klik,
+        -- dan Pabrik mati sendiri tanpa disadari (teramati: "Seed Factory disabled" 40 dtk setelah start).
+        local armedAt = -1e9
+        stop.MouseButton1Click:Connect(function()
+            if os.clock() - (HUD:GetAttribute("DraggedAt") or -1e9) < 0.35 then return end
+            if not Farm.on then return end
+            if os.clock() - armedAt > 2 then
+                armedAt = os.clock()
+                UI.Toast("Tap stop again to stop Auto Farm")
+                tw(stop, 0.15, { BackgroundTransparency = 0.6 })
+                task.delay(2, function() if stop.Parent then tw(stop, 0.3, { BackgroundTransparency = 0.88 }) end end)
+                return
+            end
+            armedAt = -1e9
+            if Farm.on then SetFeature("autofarm", false) end
+        end)
+        UI.hudStop = stop
+        local open = btnBase(HUD, { Size = UDim2.fromOffset(36, 36), BackgroundColor3 = T.white, BackgroundTransparency = 0.92, LayoutOrder = 4 })
+        corner(open, 10); line(open)
+        icon(open, "plus", 16, T.fg, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5) })
+        open.MouseButton1Click:Connect(function() UI.SetMinimized(false) end)
+        dragify(HUD, HUD)
+    end
+
+    function UI.SetMinimized(on)
+        UI.minimized = on
+        if Root then Root.Visible = UI.open ~= false and not on end
+        if HUD then HUD.Visible = UI.open ~= false and on end
+        if not on and Root and Config.uiAnim ~= false then
+            local sc = Root:FindFirstChildOfClass("UIScale")
+            local target = math.clamp(tonumber(Config.uiScale) or 1, 0.7, 1.4)
+            if sc then sc.Scale = target * 0.96; tw(sc, 0.4, { Scale = target }) end
+        end
+    end
+    UI.open = true
+    function UI.SetOpen(on)
+        -- Perangkat sentuh tanpa keyboard tidak punya Right Shift: "×" mengecilkan jadi bar HUD
+        if not on and UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
+            UI.SetMinimized(true)
+            UI.Toast("Tap + on the bar to open the window again")
+            return
+        end
+        UI.open = on
+        if Root then Root.Visible = on and not UI.minimized end
+        if HUD then HUD.Visible = on and UI.minimized end
+        if not on then UI.Toast("Hidden · Right Shift opens it again") end
+    end
+
+    ------------------------------------------------------------------ jalankan
+    function UI.Refresh()
+        for _, fn in ipairs(UI.refreshers) do pcall(fn) end
+    end
+
+    buildHUD()
+    UI.Build()
+
+    -- Semua notifikasi skrip tampil sebagai toast Navy UI
+    ToastHook = function(message)
+        UI.Toast(message)
+    end
+
+    trackConn(UserInputService.InputBegan:Connect(function(inp, gp)
+        if gp then return end
+        if inp.KeyCode == Enum.KeyCode.RightShift then UI.SetOpen(not UI.open) end
+    end))
+
+    local lastVp = vpSize()
+    local cam = workspace.CurrentCamera
+    if cam then
+        trackConn(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+            local v = vpSize()
+            if (v - lastVp).Magnitude < 40 then return end
+            lastVp = v
+            task.delay(0.3, function() if alive() then UI.Build() end end)
+        end))
+    end
+
+    -- Loop: refresh 0.5 dtk, riwayat grafik mini tiap 15 dtk, denyut status berjalan
+    task.spawn(function()
+        local lastHist = -1e9
+        while alive() and Gui.Parent do
+            local now = os.clock()
+            pcall(function()
+                if now - lastHist >= 15 then
+                    lastHist = now
+                    local function push(k, v)
+                        local h = UI.hist[k]
+                        h[#h + 1] = tonumber(v) or 0
+                        if #h > 12 then table.remove(h, 1) end
+                    end
+                    push("gems", Game.Gems())
+                    push("broken", Farm.stats.broken or 0)
+                end
+                -- Denyut lembut pada penanda "Running"
+                local pulse = 0.5 + 0.5 * math.sin(now * 3.2)
+                for _, pl in ipairs(UI.pulses or {}) do
+                    if pl.on and pl.dot and pl.dot.Parent then pl.dot.BackgroundTransparency = 0.6 * pulse end
+                end
+                if UI.live then UI.live.BackgroundTransparency = 0.5 * pulse end
+                if Root and Root.Visible then
+                    local ping = 0
+                    pcall(function() ping = math.floor(Player:GetNetworkPing() * 1000) end)
+                    local wn = Game.WorldName()
+                    MetaL.Text = string.format("Own a World  %s  %d ms", wn ~= "" and wn or "-", ping)
+                    UI.gemL.Text = fmtNum(Game.Gems())
+                    -- Sisa durasi key ikut berjalan di kartu akun (kiri bawah)
+                    if UI.accKey and Gate.key ~= "" then
+                        local left = Gate.Remaining and Gate.Remaining() or Gate.remainingText
+                        UI.accKey.Text = (left ~= "" and (Gate.key .. "  ·  " .. left)) or Gate.key
+                    end
+                end
+            end)
+            if math.floor(now * 2) ~= math.floor((now - 0.05) * 2) then
+                pcall(function()
+                    if Root and Root.Visible then
+                        UI.Refresh()
+                    elseif UI.minimized and UI.hudL then
+                        -- Cincin penuh selama Auto Farm berjalan
+                        local busy = Farm.on
+                        UI.hudRing.Set(busy and 1 or 0, "")
+                        UI.hudL.Text = busy and string.format("Auto Farm · %d broken", Farm.stats.broken) or "ANCH Hub"
+                        UI.hudS.Text = busy and tostring(Farm.status) or "tap + to open"
+                        UI.hudStop.Visible = busy
+                    end
+                end)
+            end
+            task.wait(0.05)
+        end
+    end)
+end)() end
+
+----------------------------------------------------------------------
+-- INISIALISASI & CLEANUP
+----------------------------------------------------------------------
+Session.Cleanup = function()
+    Session.Alive = false
+    for _, f in ipairs({ Farm, Collect, ClickTp, Fish, Afk }) do
+        if f.on and f.Stop then pcall(f.Stop) end
+    end
+    -- Stop() di atas tidak menyimpan sesi: fitur yang aktif tetap tercatat di Config.session
+    -- supaya menyala lagi waktu hub dimuat ulang.
+    for _, conn in ipairs(Session.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(Session.Connections)
+    if Session.NavyGui then pcall(function() Session.NavyGui:Destroy() end) end
+    if Farm.GridGui then pcall(function() Farm.GridGui:Destroy() end) end
+    Game.Release()
+end
+
+-- Tutup skrip sepenuhnya (tombol "Close ANCH Hub")
+Session.Unload = function(quiet)
+    if Session.unloading then return end
+    Session.unloading = true
+    pcall(SaveConfig)
+    if not quiet then
+        pcall(Notify, "ANCH HUB ditutup. Jalankan loader lagi kalau mau dipakai lagi.", "ANCH HUB", 4, true)
+    end
+    pcall(Session.Cleanup)
+    task.defer(function()
+        if G.__ANCHHubSession == Session then G.__ANCHHubSession = nil end
+        G.__ANCHHub_LoadingAt = nil
+    end)
+end
+
+task.spawn(function()
+    G.__ANCHHub_LoadingAt = nil
+    Stats.Reset()
+    UIInitializing = false
+    Notify("ANCH HUB v" .. HUB_VERSION .. " (Own a World) loaded!", "ANCH HUB", 4, true)
+
+    -- Anti-AFK selalu menyala di awal (sama dengan GrowBlox)
+    Afk.Start()
+
+    if Config.autoRestore then
+        for key, feature in pairs(Features) do
+            if Config.session[key] and not feature.get() and Gate.FeatureAllowed(key)
+                and (not feature.canRestore or feature.canRestore()) then
+                pcall(feature.set, true)
+            end
+        end
+        if RefreshHub then RefreshHub() end
+    end
+end)
